@@ -39,8 +39,10 @@ async function findChromium() {
 // fighters, both health bars, and a move out with its range guide. The round card shot proves none
 // of "moves with ranges", so it is a small cell, not the cover.
 const SHOTS = [
+  // The cover proves the most: two fighters, both health bars, both meters, and a move out with
+  // its range guide. The small cells add the super, the combo and the match winner.
   { name: '1-exchange', shot: 'play', claim: 'a move is out with its range guide' },
-  { name: '2-standoff', shot: 'start', claim: 'both fighters standing, round card up' },
+  { name: '2-super', shot: 'super', claim: 'the super lands with a full meter spent' },
   { name: '3-combo', shot: 'combo', claim: 'a combo counter is on screen' },
   { name: '4-finish', shot: 'end', claim: 'a knockout and a match winner' },
 ];
@@ -90,6 +92,10 @@ for (const spec of SHOTS) {
       hitboxesOut: [m.p1, m.p2].filter((f) => f.hitbox() !== null).map((f) => f.move),
       p1State: m.p1.state,
       p2State: m.p2.state,
+      // The super shot is held to the move having actually fired and been paid for.
+      lastMove: m.p1.move ?? m.p1.lastFinishedMove ?? null,
+      p1Meter: m.p1.meter,
+      p2Down: m.p2.knockedDown,
       sparks: g.sparks.length,
     };
   });
@@ -118,7 +124,12 @@ if (errors.length > 0) {
 // Assert the shots say what their names say. A shot that fails here is not shippable.
 const failures = [];
 const by = Object.fromEntries(results.map((r) => [r.name, r.state]));
-if (!(by['2-standoff'].phase === 'ready')) failures.push('2-standoff: not on the round card');
+// The super shot must have actually fired the super: a still of a full meter sitting there
+// proves nothing about the move existing.
+if (by['2-super'].lastMove !== 'breaker') {
+  failures.push(`2-super: super did not fire (lastMove=${by['2-super'].lastMove})`);
+}
+if (by['2-super'].p1Meter >= 100) failures.push('2-super: meter was not spent');
 // "A move is out with its range guide" is only true when a hitbox is actually out: a move still in
 // startup, or already recovering, draws a fighter in stance and no guide, which is what this shot
 // used to ship while its state check passed.

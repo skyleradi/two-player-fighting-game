@@ -12,6 +12,8 @@
 // All of it is properties of this file. The renderer only ever draws the state it is handed.
 
 import { PHYS, MOVES, FRAME, MATCH, STAGE, seconds } from './config.js';
+import { MotionBuffer, readDirection, readButtons, resolveCommand } from './motion.js';
+import { COMMANDS } from './config.js';
 
 const FACING = { right: 1, left: -1 };
 
@@ -49,7 +51,7 @@ export class Fighter {
     this.hasHit = false;
     this.stunTime = 0;
     this.walkPhase = 0;
-    this.lastInput = { attack: false, jump: false };
+    this.lastInput = { attack: false, jump: false, throw: false, super: false };
     this.flash = 0;
     this.hitFlash = 0;
     // Impact freeze, shared by both fighters: whoever is hit stops the world for a few frames.
@@ -63,14 +65,40 @@ export class Fighter {
     this.guardHeight = 'mid';
     // Damage taken this sequence, for the combo counter and the damage readout.
     this.lastDamage = 0;
+    // ---- meter, invulnerability and floor state: the layer jurus and throws sit on ----
+    this.meter = 0;
+    this.invulnTime = 0;
+    this.knockedDown = false;
+    this.downTime = 0;
+    // Consecutive state frame counter for the dash, so a dash has a fixed length.
+    this.dashTime = 0;
+    this.dashDir = 0;
+    // Frames since the current move started, for the super freeze and for invuln bookkeeping.
+    this.superFreeze = 0;
+    this.motion = new MotionBuffer();
+  }
+
+  /** Meter is capped and only ever spent through startMove. */
+  gainMeter(amount) {
+    this.meter = Math.min(MATCH.meterMax, this.meter + amount);
+  }
+
+  get canSuper() {
+    return this.meter >= MATCH.superCost;
   }
 
   get alive() {
     return this.health > 0;
   }
 
+  /**
+   * Off the floor. The threshold is 0.5 world units to ignore float noise, but a jump starts at
+   * y=0.01 with upward velocity, so velocity has to count too — otherwise the frame after the
+   * jump reads as grounded, gravity is never applied in the grounded branch, and the fighter
+   * never leaves the floor at all. That was a real bug: every jump was a one-frame animation.
+   */
   get airborne() {
-    return this.y > 0.5;
+    return this.y > 0.5 || this.vy > 0.5;
   }
 
   /** The body box used for pushing and for the opponent's hit test. */
@@ -98,7 +126,9 @@ export class Fighter {
     const { startup, active } = spec;
     if (this.moveTime < seconds(startup) || this.moveTime >= seconds(startup + active)) return null;
     const body = this.bounds();
-    const reach = spec.reach;
+    // A throw has its own, much shorter reach: that is why it is the answer to a turtle and not a
+    // replacement for a strike. A projectile move keeps a normal box but spawns a shot.
+    const reach = spec.kind === 'throw' ? PHYS.throwRange : spec.reach;
     // A low move sweeps at the shins, a high move at the head. The band is what the guard reads.
     const band = spec.height === 'low' ? [0.04, 0.34]
       : spec.height === 'high' ? [0.62, 0.98]
@@ -128,10 +158,15 @@ export class Fighter {
    *   standing guard — stops high and mid; a low move goes under it
    *   crouching guard — stops low and mid; a high move goes over it
    *
+   * A throw ignores the guard entirely (that is the point of a throw) and a super is unblockable,
+   * so both report 'hit' — but the match resolves them differently, because a throw whiffs on an
+   * airborne defender and a super does not.
+   *
    * Returns 'block' when the guard holds, 'duck' when the move passes over or under it, and
    * 'hit' when no guard is up at all.
    */
   guardAgainst(spec) {
+    if (spec.guard === 'unblockable' || spec.kind === 'throw' || spec.kind === 'super') return 'hit';
     if (!this.blocking || this.airborne) return 'hit';
     const crouched = this.crouching;
     if (spec.height === 'high') return crouched ? 'duck' : 'block';
@@ -155,6 +190,7 @@ export class Fighter {
     if (this.flash > 0) this.flash = Math.max(0, this.flash - FRAME * 4);
     if (this.hitFlash > 0) this.hitFlash = Math.max(0, this.hitFlash - FRAME * 3);
     if (this.guardFlash > 0) this.guardFlash = Math.max(0, this.guardFlash - FRAME * 5);
+    if (this.invulnTime > 0) this.invulnTime = Math.max(0, this.invulnTime - FRAME);
 
     if (this.state === 'ko') {
       this.vy -= PHYS.gravity * FRAME;
@@ -166,6 +202,11 @@ export class Fighter {
     // Face the rival whenever there is nothing else to do, so a cross-up reads naturally.
     if (this.actionable && rival !== null) this.facing = rival.x >= this.x ? FACING.right : FACING.left;
 
+    // The motion history is fed every frame, before any early return, so a command is never lost
+    // because the fighter happened to be in recovery when the last direction arrived.
+    const dir = readDirection(input, this.facing);
+    this.motion.push(dir);
+
     if (this.state === 'juggle') {
       // A juggled fighter is airborne and helpless until they land.
       this.stunTime -= FRAME;
@@ -176,6 +217,22 @@ export class Fighter {
       if (!this.airborne && this.vy === 0) {
         this.setState('idle');
         this.airborneHits = 0;
+      }
+      return;
+    }
+
+    if (this.knockedDown) {
+      // A knockdown: on the floor, then up. Nothing can be done until it ends, which is what
+      // makes a sweep worth landing.
+      this.downTime -= FRAME;
+      this.x += this.vx * FRAME;
+      this.vx *= 0.82;
+      this.applyGravity();
+      this.clampToStage();
+      if (this.downTime <= 0) {
+        this.knockedDown = false;
+        this.setState('idle');
+        this.invulnTime = Math.max(this.invulnTime, 0.16);   // wake-up safety
       }
       return;
     }
@@ -194,8 +251,9 @@ export class Fighter {
       this.moveTime += FRAME;
       const spec = MOVES[this.move];
       const total = seconds(spec.startup + spec.active + spec.recovery);
-      // A little forward drift on the move itself, so an attack carries you into range.
-      this.x += this.vx * FRAME * 0.3;
+      // A little forward drift on the move itself, so an attack carries you into range. A dash
+      // move keeps its momentum, which is what makes the dash elbow a punish.
+      this.x += this.vx * FRAME * (spec.kind === 'strike' ? 0.3 : 0.3);
       this.vx *= 0.82;
       this.applyGravity();
       if (this.moveTime >= total) {
@@ -207,6 +265,17 @@ export class Fighter {
       return;
     }
 
+    // ---- dashing: a fixed-length slide that ignores the stick, so it is a commitment ----
+    if (this.dashTime > 0) {
+      this.dashTime -= 1;
+      this.x += this.dashDir * (this.dashDir === this.facing ? PHYS.dashSpeed : PHYS.backdashSpeed) * FRAME;
+      this.walkPhase += 0.9;
+      this.setState(this.dashDir === this.facing ? 'walk' : 'walk');
+      this.clampToStage();
+      if (this.dashTime === 0) this.setState('idle');
+      return;
+    }
+
     // ---- free movement ----
     this.crouching = input.down && !this.airborne;
     // A guard is up when the fighter holds back or crouches; walking forward is exposed.
@@ -215,11 +284,11 @@ export class Fighter {
 
     if (!this.airborne) {
       const speed = input.back ? PHYS.backSpeed : PHYS.walkSpeed;
-      const dir = (input.right ? 1 : 0) - (input.left ? 1 : 0);
-      const away = dir !== 0 && Math.sign(dir) !== this.facing;
+      const dirX = (input.right ? 1 : 0) - (input.left ? 1 : 0);
+      const away = dirX !== 0 && Math.sign(dirX) !== this.facing;
       const move = away ? Math.min(speed, PHYS.backSpeed) : speed;
-      if (dir !== 0 && !this.crouching) {
-        this.x += dir * move * FRAME;
+      if (dirX !== 0 && !this.crouching) {
+        this.x += dirX * move * FRAME;
         this.walkPhase += Math.abs(move) * FRAME * 0.05;
         this.setState('walk');
       } else if (this.crouching) {
@@ -237,18 +306,56 @@ export class Fighter {
 
     // Attacks and jumps start only from a free state, and a held button does not repeat.
     if (this.actionable) {
-      if (input.attack && !this.lastInput.attack && !this.airborne) {
-        this.startMove(input.attack);
+      const buttons = readButtons(input);
+      const pressed = input.attack && !this.lastInput.attack;
+      // The throw and the super have their own keys, so they can never be shadowed by a plain
+      // button. Each is its own rising edge.
+      const throwPressed = input.throw && !this.lastInput.throw;
+      const superPressed = input.super && !this.lastInput.super;
+
+      // A dedicated super key outranks everything: it is the button the player presses when the
+      // bar is full and they mean it, and it must never resolve to a throw instead.
+      if (superPressed) {
+        this.startMove('breaker');
+      } else if (throwPressed) {
+        this.startMove('grab');
+      } else if (pressed) {
+        // A command move outranks the plain button: that is the reward for the motion.
+        const commanded = resolveCommand(COMMANDS, this.motion, buttons);
+        if (commanded !== null && this.startMove(commanded)) {
+          this.motion.clear();
+        } else if (input.attack && !this.airborne) {
+          this.startMove(input.attack);
+        }
       } else if (input.jump && !this.lastInput.jump && !this.airborne && !this.crouching) {
         this.vy = PHYS.jumpSpeed;
         this.y = 0.01;
         this.vx = 0;
         this.setState('jump');
       }
+
+      // Dashes. A double tap is the commitment; a backdash carries invulnerability, which is the
+      // answer to a super and the reason not to hold guard forever.
+      if (!this.airborne && this.dashTime === 0 && pressed === false) {
+        if (this.motion.dashed() && input.right !== input.left) {
+          const forward = (input.right && this.facing === 1) || (input.left && this.facing === -1);
+          this.dashDir = forward ? this.facing : -this.facing;
+          this.dashTime = forward ? PHYS.dashFrames : PHYS.backdashFrames;
+          if (!forward) this.invulnTime = Math.max(this.invulnTime, seconds(PHYS.backdashInvuln));
+          this.motion.clear();
+          this.blocking = false;
+          this.setState('walk');
+          this.lastInput.attack = input.attack;
+          this.lastInput.jump = input.jump;
+          return;
+        }
+      }
     }
 
     this.lastInput.attack = input.attack;
     this.lastInput.jump = input.jump;
+    this.lastInput.throw = input.throw;
+    this.lastInput.super = input.super;
     this.clampToStage();
   }
 
@@ -269,14 +376,30 @@ export class Fighter {
     this.stateTime = 0;
   }
 
+  /**
+   * Start a move, if it can be paid for. Returns false when it cannot, so the caller can fall
+   * back to a plain button — a jurus the player cannot afford should still throw a jab rather
+   * than swallow the input.
+   */
   startMove(kind) {
     const spec = MOVES[kind];
-    if (spec === undefined) return;
+    if (spec === undefined) return false;
+    const cost = spec.cost ?? 0;
+    if (cost > 0 && this.meter < cost) return false;
+
+    this.meter -= cost;
     this.move = kind;
     this.moveTime = 0;
     this.hasHit = false;
     this.setState('attack');
     this.blocking = false;
+
+    // A reversal carries invulnerability from its first startup frame, which is what makes it a
+    // reversal rather than a move.
+    if (spec.invuln) this.invulnTime = Math.max(this.invulnTime, seconds(spec.invuln));
+    // A command dash move launches the fighter forward.
+    if (kind === 'dashelbow') this.vx = this.facing * 210;
+    return true;
   }
 
   /**
@@ -285,6 +408,8 @@ export class Fighter {
    */
   takeHit(spec, guard, fromFacing) {
     if (guard === 'duck') return { landed: false, ducked: true };
+    // Invulnerable frames (a reversal's startup, a backdash) make the move pass through.
+    if (this.invulnTime > 0) return { landed: false, avoided: true };
 
     if (guard === 'block') {
       this.health = Math.max(0, this.health - spec.chip);
@@ -292,6 +417,9 @@ export class Fighter {
       this.guardFlash = 1;
       this.vx = -fromFacing * spec.push * 0.30;
       this.hitstop = Math.max(this.hitstop, seconds(spec.hitstop) * 0.6);
+      // A blocked move still builds the defender's meter a little: turtling is not free, but it
+      // is not punished into the floor either.
+      this.gainMeter(Math.max(1, Math.round((spec.meter ?? 5) * 0.5)));
       return { landed: false, blocked: true, chip: spec.chip };
     }
 
@@ -321,6 +449,19 @@ export class Fighter {
       this.moveTime = 0;
       this.setState('juggle');
       return { landed: true, damage: spec.damage, launched: true };
+    }
+
+    if (spec.knockdown) {
+      // A sweep puts the defender on the floor. Being down is a real state: it cannot be
+      // mashed out of, so the attacker gets to choose their next move.
+      this.knockedDown = true;
+      this.downTime = spec.stun;
+      this.vy = Math.max(this.vy, 90);
+      this.y = Math.max(this.y, 0.01);
+      this.move = null;
+      this.moveTime = 0;
+      this.setState('juggle');
+      return { landed: true, damage: spec.damage, knockdown: true };
     }
 
     if (this.airborne) {

@@ -12,7 +12,7 @@
 // back wall of lit panels, a crowd tier behind it, and a light rig overhead. Depth is what
 // separates a screenshot of a game from a screenshot of a diagram.
 
-import { STAGE, VIEW, COLORS, MOVES } from './config.js';
+import { STAGE, VIEW, COLORS, MOVES, COMMANDS, MATCH } from './config.js';
 import { PHASE } from './match.js';
 import { drawFighter, lerp, clamp01 } from './figure.js';
 
@@ -41,6 +41,26 @@ function roundRect(ctx, x, y, w, h, r) {
  * A tapered limb segment: a quad from a wide base to a narrow tip, with a dark edge and a lit
  * side. Two rounded caps make it read as a limb with volume rather than a stroked line.
  */
+/**
+ * The camera. A fighting game is not a flat side view: the stage is a box and the camera looks
+ * into it, which is what gives the floor perspective, the light rig a vanishing point, and the
+ * crowd a depth order. This is the one place that decides how much of that box is on screen.
+ *
+ * `zoom` > 1 pushes in (the fighters fill more of the frame), `look` shifts the frame toward the
+ * action so a corner fight is not half empty stage, and a small parallax on the background comes
+ * free from drawing the arena in a wider space than the camera shows.
+ */
+export function cameraFor(match) {
+  const midX = (match.p1.x + match.p2.x) / 2;
+  const gap = Math.abs(match.p2.x - match.p1.x);
+  // Tighter when the fighters are close, wider when they are apart: the camera breathes with the
+  // fight instead of sitting still. Clamped so it can never invert or clip a fighter.
+  const zoom = 1.10 + Math.max(0, 0.20 - gap / 900);
+  // Look toward the action, damped hard so the background does not swim.
+  const look = (midX - STAGE.width / 2) * 0.22;
+  return { zoom, look, midX };
+}
+
 /**
  * The arena. One-point perspective: a receding floor grid, a back wall of lit panels, three
  * tiers of crowd silhouettes, a truss of overhead lights and haze between them. Drawn once per
@@ -181,6 +201,9 @@ export function drawArena(ctx, t = 0) {
   ctx.restore();
 
   // --- the floor, in perspective ---
+  // The floor is a real ground plane rather than a gradient: tiles are laid out in world depth
+  // and projected to the screen, so the grid compresses toward the horizon the way a floor does
+  // when a camera looks down it. A flat grid reads as wallpaper; a projected one reads as depth.
   const floor = ctx.createLinearGradient(0, floorY, 0, H);
   floor.addColorStop(0, '#2c3a58');
   floor.addColorStop(0.22, '#222b46');
@@ -188,37 +211,76 @@ export function drawArena(ctx, t = 0) {
   ctx.fillStyle = floor;
   ctx.fillRect(0, floorY, W, H - floorY);
 
+  // Project a point on the ground plane to the screen: x in stage units, z in depth (0 at the
+  // fighters' line, 1 at the back wall). This is what makes the floor a plane and not a pattern.
+  const groundY = STAGE.floorY;
+  const project = (x, z) => {
+    const s = 1 / (1 + z * 2.2);
+    return {
+      x: vanishX + (x - vanishX) * s,
+      y: groundY + (H - groundY) * (1 - s) * 0.55,
+    };
+  };
+
+  // Tile lines running into the depth, plus the cross lines that bunch toward the horizon.
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(0, floorY, W, H - floorY);
+  ctx.clip();
+  for (let i = -16; i <= 16; i++) {
+    const x0 = vanishX + i * 30;
+    ctx.strokeStyle = `rgba(130, 180, 250, ${0.055 + Math.max(0, 0.11 - Math.abs(i) * 0.008)})`;
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    for (let k = 0; k <= 10; k++) {
+      const p = project(x0, k / 10);
+      k === 0 ? ctx.moveTo(p.x, p.y) : ctx.lineTo(p.x, p.y);
+    }
+    ctx.stroke();
+  }
+  for (let z = 0; z <= 1.0001; z += 0.1) {
+    const a = project(0, z);
+    const b = project(W, z);
+    // Near lines are brighter and thicker, far ones fade: the cheapest depth cue there is.
+    const alpha = 0.20 * (1 - z) + 0.02;
+    ctx.strokeStyle = `rgba(140, 190, 255, ${alpha})`;
+    ctx.lineWidth = 1.4 * (1 - z) + 0.5;
+    ctx.beginPath();
+    ctx.moveTo(a.x, a.y);
+    ctx.lineTo(b.x, b.y);
+    ctx.stroke();
+  }
+  ctx.restore();
+
+  // A wet sheen: the light rig reflected in the floor, which is what sells a polished surface.
+  ctx.save();
+  ctx.globalCompositeOperation = 'lighter';
+  for (let i = 0; i < 5; i++) {
+    const lx = 65 + i * 87.5;
+    const refl = ctx.createLinearGradient(lx, floorY, lx, H);
+    refl.addColorStop(0, 'rgba(255, 226, 170, 0.10)');
+    refl.addColorStop(0.5, 'rgba(150, 190, 255, 0.035)');
+    refl.addColorStop(1, 'rgba(0, 0, 0, 0)');
+    ctx.fillStyle = refl;
+    const w = 26 + i * 2;
+    ctx.beginPath();
+    ctx.moveTo(lx - w * 0.35, floorY);
+    ctx.lineTo(lx + w * 0.35, floorY);
+    ctx.lineTo(lx + w, H);
+    ctx.lineTo(lx - w, H);
+    ctx.closePath();
+    ctx.fill();
+  }
+  ctx.restore();
+
   // The stage apron: a bright lip the fighters stand behind.
   ctx.fillStyle = 'rgba(170, 212, 255, 0.85)';
   ctx.fillRect(0, floorY - 1, W, 1.5);
   ctx.fillStyle = 'rgba(120, 170, 255, 0.16)';
   ctx.fillRect(0, floorY + 0.5, W, 5);
 
-  // Floor grid receding to the vanishing point.
-  ctx.save();
-  ctx.beginPath();
-  ctx.rect(0, floorY, W, H - floorY);
-  ctx.clip();
-  for (let i = -14; i <= 14; i++) {
-    ctx.strokeStyle = `rgba(130, 175, 245, ${0.05 + Math.max(0, 0.16 - Math.abs(i) * 0.011)})`;
-    ctx.lineWidth = 1;
-    ctx.beginPath();
-    ctx.moveTo(vanishX + i * 13, vanishY);
-    ctx.lineTo(vanishX + i * 75, H + 30);
-    ctx.stroke();
-  }
-  // Depth lines, spaced by a perspective series so they bunch toward the horizon.
-  for (let i = 1; i <= 9; i++) {
-    const f = i / 9;
-    const y = floorY + (H - floorY) * (f * f);
-    ctx.strokeStyle = `rgba(130, 175, 245, ${0.12 * (1 - f) + 0.02})`;
-    ctx.lineWidth = 1;
-    ctx.beginPath();
-    ctx.moveTo(0, y);
-    ctx.lineTo(W, y);
-    ctx.stroke();
-  }
-  ctx.restore();
+  // The old flat grid is gone: the projected ground plane above replaces it. Two grids stacked
+  // on the same floor fought each other and read as noise rather than depth.
 
   // A warm reflection pool under the fight, so the fighters sit in the light.
   const pool = ctx.createRadialGradient(vanishX, floorY + 17, 4, vanishX, floorY + 17, 165);
@@ -300,6 +362,10 @@ export function drawHud(ctx, match, t = 0) {
   drawPips(ctx, leftX, top + barH + 12, match.wins.p1, COLORS.p1.trim, 'left');
   drawPips(ctx, rightX + barW, top + barH + 12, match.wins.p2, COLORS.p2.trim, 'right');
 
+  // --- the meter: a super bar under each health bar, the way a modern fighter shows it ---
+  drawMeter(ctx, leftX, top + barH + 22, barW, 9, match.p1.meter, COLORS.p1, 'left', t);
+  drawMeter(ctx, rightX, top + barH + 22, barW, 9, match.p2.meter, COLORS.p2, 'right', t);
+
   // --- names, with each fighter's move list under their own bar ---
   ctx.save();
   ctx.textBaseline = 'top';
@@ -311,6 +377,30 @@ export function drawHud(ctx, match, t = 0) {
   ctx.fillStyle = COLORS.p2.accent;
   ctx.textAlign = 'right';
   ctx.fillText(match.p2IsCpu ? match.p2.name + '  ·  CPU' : match.p2.name, rightX + barW, top - 19);
+  ctx.restore();
+
+  // --- the command list, so a still frame teaches the jurus ---
+  // Drawn as its own panel in the lower-left, because a fighting game that shows its notation is
+  // legible to a player who has never seen it: 236+P reads as a quarter circle, not a mystery.
+  ctx.save();
+  ctx.textBaseline = 'middle';
+  ctx.font = '700 9px ui-monospace, Menlo, monospace';
+  const cmdX = 40;
+  let cmdY = VIEW.height - 96;
+  ctx.fillStyle = 'rgba(6, 10, 20, 0.55)';
+  roundRect(ctx, cmdX - 8, cmdY - 12, 250, 84, 6);
+  ctx.fill();
+  ctx.fillStyle = 'rgba(150, 195, 255, 0.75)';
+  ctx.fillText('JURUS', cmdX, cmdY - 3);
+  cmdY += 14;
+  for (const cmd of COMMANDS) {
+    const glyph = cmd.motion + (cmd.button ? '+' + cmd.button : '');
+    ctx.fillStyle = 'rgba(255, 214, 120, 0.95)';
+    ctx.fillText(glyph.padEnd(7, ' '), cmdX, cmdY);
+    ctx.fillStyle = 'rgba(200, 220, 250, 0.78)';
+    ctx.fillText(cmd.note, cmdX + 62, cmdY);
+    cmdY += 11;
+  }
   ctx.restore();
 
   // --- combo counter, on the attacker's side ---
@@ -348,6 +438,71 @@ export function drawHud(ctx, match, t = 0) {
   ctx.fillText('P1  A/D move   S crouch   W jump   J jab   K straight   U low   L heavy', 40, VIEW.height - 12);
   ctx.textAlign = 'right';
   ctx.fillText('R restart   F toggle CPU', W - 40, VIEW.height - 12);
+  ctx.restore();
+}
+
+/**
+ * A super meter: a thin bar under the health bar that fills from the outside in, so the two
+ * players' bars mirror each other the way the health bars do. A full bar pulses, because a
+ * resource the player has to notice is a resource they will use.
+ */
+function drawMeter(ctx, x, y, w, h, value, colors, align, t) {
+  const pct = Math.max(0, Math.min(1, value / MATCH.meterMax));
+  const full = pct >= 1;
+
+  ctx.save();
+  // Track.
+  ctx.fillStyle = 'rgba(4, 6, 13, 0.85)';
+  roundRect(ctx, x - 1, y - 1, w + 2, h + 2, 2.5);
+  ctx.fill();
+
+  // Fill grows from the screen edge inward on each side, mirroring the health bar.
+  const fw = w * pct;
+  const fx = align === 'left' ? x : x + w - fw;
+  const grad = ctx.createLinearGradient(fx, y, fx, y + h);
+  if (full) {
+    grad.addColorStop(0, '#fff3b0');
+    grad.addColorStop(0.5, '#ffc63d');
+    grad.addColorStop(1, '#ff8a1e');
+  } else {
+    grad.addColorStop(0, colors.accent);
+    grad.addColorStop(1, colors.trim);
+  }
+  ctx.fillStyle = grad;
+  roundRect(ctx, fx, y, fw, h, 2);
+  ctx.fill();
+
+  // A full meter breathes; an empty one is a dark trough.
+  if (full) {
+    ctx.globalAlpha = 0.35 + Math.sin(t * 6) * 0.25;
+    ctx.fillStyle = '#fff8d0';
+    roundRect(ctx, fx, y, fw, h, 2);
+    ctx.fill();
+    ctx.globalAlpha = 1;
+  }
+
+  // Segment ticks, so the bar reads as four fifths and a player can count jurus.
+  ctx.strokeStyle = 'rgba(6, 10, 20, 0.75)';
+  ctx.lineWidth = 1;
+  for (let i = 1; i < 4; i++) {
+    const tx = x + (w * i) / 4;
+    ctx.beginPath();
+    ctx.moveTo(tx, y);
+    ctx.lineTo(tx, y + h);
+    ctx.stroke();
+  }
+
+  // The label sits INSIDE the track, on the side the fill has not reached, so it never covers
+  // the fill. "METER 0" over a spent bar looked like a broken HUD in a screenshot; the label
+  // only earns its place when there is something to say.
+  if (full || pct > 0) {
+    ctx.font = '700 7px ui-monospace, Menlo, monospace';
+    ctx.textBaseline = 'middle';
+    ctx.textAlign = align === 'left' ? 'right' : 'left';
+    ctx.fillStyle = full ? 'rgba(255, 236, 170, 0.95)' : 'rgba(150, 185, 235, 0.55)';
+    const lx = align === 'left' ? x + w - 3 : x + 3;
+    ctx.fillText(full ? 'SUPER READY' : 'METER ' + Math.round(value), lx, y + h / 2);
+  }
   ctx.restore();
 }
 
@@ -470,7 +625,15 @@ export function drawCards(ctx, match) {
     const who = match.roundWinner === 'p1' ? match.p1.name
       : match.roundWinner === 'p2' ? (match.p2IsCpu ? 'CPU' : match.p2.name)
         : 'NOBODY';
-    card(ctx, W / 2, 208, who + ' TAKES THE ROUND',
+    // Name the loser too. "CPU TAKES THE ROUND" beside "KAZE WINS THE MATCH" is true only when the
+    // CPU took this round and KAZE took the match, and a reader who is not holding the score in
+    // their head reads it as a contradiction — a real ambiguity, not a bug, and two extra words
+    // remove it.
+    const loser = match.roundWinner === 'p1' ? (match.p2IsCpu ? 'CPU' : match.p2.name)
+      : match.roundWinner === 'p2' ? match.p1.name : null;
+    const roundLine = loser ? `${who} TAKES THE ROUND · ${loser} ${Math.max(match.wins.p1, match.wins.p2) - 1}–${Math.min(match.wins.p1, match.wins.p2)}`
+      : 'ROUND DRAWN';
+    card(ctx, W / 2, 208, roundLine,
       Math.min(1, Math.max(0, (match.phaseTime - 0.15) / 0.15)), '#eef4ff', 23);
 
     if (match.phase === PHASE.matchEnd) {

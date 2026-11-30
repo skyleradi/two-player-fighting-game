@@ -8,11 +8,16 @@ const BINDINGS = [
     right: ['KeyD'],
     jump: ['KeyW'],
     down: ['KeyS'],
-    // A Tekken pad is four buttons; this maps the four to the limb and the height.
+    // A Tekken pad is four buttons; this maps the four to the limb and the height, and gives the
+    // throw and the super keys of their own. They cannot share a button: a button pair that both
+    // commands answer to would always resolve to the first one, and the super would be
+    // unreachable — which is exactly what a headless test caught.
     jab: ['KeyJ'],
     straight: ['KeyK'],
     lowKick: ['KeyU'],
     heavy: ['KeyL'],
+    throw: ['KeyI'],
+    super: ['KeyO'],
   },
   {
     side: 'p2',
@@ -24,12 +29,17 @@ const BINDINGS = [
     straight: ['Digit2'],
     lowKick: ['Digit4'],
     heavy: ['Digit3'],
+    throw: ['Digit5'],
+    super: ['Digit6'],
   },
 ];
 
 /** One reading per player per frame, in the shape Fighter.step expects. */
 export function emptyPad() {
-  return { left: false, right: false, back: false, jump: false, down: false, attack: false };
+  return {
+    left: false, right: false, back: false, jump: false, down: false,
+    attack: false, throw: false, super: false,
+  };
 }
 
 export class Input {
@@ -69,6 +79,8 @@ export class Input {
         : held(binding.lowKick) ? 'lowKick'
           : held(binding.straight) ? 'straight'
             : held(binding.jab) ? 'jab' : false;
+      pad.throw = held(binding.throw);
+      pad.super = held(binding.super);
 
       // "back" is what the fighter treats as guarding; the fighter resolves the direction,
       // because back is right for one player and left for the other.

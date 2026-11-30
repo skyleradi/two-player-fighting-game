@@ -6,7 +6,7 @@
 // the impact freeze, and the sound cues. Each is emitted as an event so presentation stays out
 // of the simulation.
 
-import { MATCH } from './config.js';
+import { MATCH, seconds } from './config.js';
 import { Fighter, separate, hitstopSeconds } from './fighter.js';
 
 export const PHASE = {
@@ -46,6 +46,7 @@ export class Match {
     this.combo = { side: null, count: 0, damage: 0, at: 0 };
     this.announce = null;        // { text, sub, at, kind } for the renderer's banner
     this.shake = 0;
+    this.freeze = 0;        // super freeze: the world holds while a super lands
     this.newRound();
   }
 
@@ -61,6 +62,7 @@ export class Match {
     this.events.length = 0;
     this.combo = { side: null, count: 0, damage: 0, at: 0 };
     this.shake = 0;
+    this.freeze = 0;
   }
 
   get over() {
@@ -93,6 +95,15 @@ export class Match {
     }
 
     if (this.phase === PHASE.fight) {
+      // A super freeze holds the world: the clock stops and neither fighter acts, so the moment
+      // reads as a super and not as another poke. It ends on its own timer.
+      if (this.freeze > 0) {
+        this.freeze = Math.max(0, this.freeze - 1 / 60);
+        this.p1.step(this.still(), this.p2);
+        this.p2.step(this.still(), this.p1);
+        separate(this.p1, this.p2);
+        return;
+      }
       this.clock = Math.max(0, this.clock - 1 / 60);
       const p2Pad = this.p2IsCpu ? this.cpu.read(this.p1) : pads.p2;
       this.p1.step(this.resolveBack(pads.p1, this.p1, this.p2), this.p2);
@@ -128,7 +139,10 @@ export class Match {
 
   /** A pad with nothing pressed, for the round card and the end cards. */
   still() {
-    return { left: false, right: false, back: false, jump: false, down: false, attack: false };
+    return {
+      left: false, right: false, back: false, jump: false, down: false,
+      attack: false, throw: false, super: false,
+    };
   }
 
   /**
@@ -147,6 +161,10 @@ export class Match {
       jump: !!pad.jump,
       down: !!pad.down,
       attack: pad.attack ?? false,
+      // These must be carried through: rebuilding the pad and forgetting a button silently
+      // disables it, which is how the super key was dead for a while without any error.
+      throw: !!pad.throw,
+      super: !!pad.super,
     };
   }
 
@@ -170,6 +188,15 @@ export class Match {
       attacker.hasHit = true;
       const guard = defender.guardAgainst(box.spec);
 
+      // A throw whiffs on an airborne defender and on a backdash, and the whiff IS the punish:
+      // the attacker is left in recovery while the defender lands. A super never whiffs.
+      if (box.spec.kind === 'throw' && (defender.airborne || defender.invulnTime > 0)) {
+        this.events.push({ kind: 'throwWhiff', by: attackerSide, move: 'grab' });
+        attacker.moveTime = Math.max(attacker.moveTime,
+          seconds(box.spec.startup + box.spec.active + box.spec.recovery) - 0.001);
+        continue;
+      }
+
       // A duck is a whiff that still cost the attacker their recovery. Emit it so the HUD can
       // say "DUCKED" and the player learns the guard triangle exists.
       if (guard === 'duck') {
@@ -184,6 +211,12 @@ export class Match {
       const x = (box.left + box.right) / 2;
       const y = (box.bottom + box.top) / 2;
 
+      // Invulnerable frames made it pass through: the attacker gets nothing, not even meter.
+      if (result.avoided) {
+        this.events.push({ kind: 'avoid', by: defenderSide, move: box.spec.name, x, y });
+        continue;
+      }
+
       if (result.blocked) {
         this.events.push({
           kind: 'block', by: attackerSide, move: box.spec.name,
@@ -192,6 +225,10 @@ export class Match {
         this.combo = { side: null, count: 0, damage: 0, at: 0 };
         continue;
       }
+
+      // A clean hit pays the attacker meter. This is the loop that makes jurus earnable: you
+      // cannot open a round with a super, you have to fight your way to it.
+      attacker.gainMeter(box.spec.meter ?? 0);
 
       // A clean hit extends the combo for the attacker.
       const sameSide = this.combo.side === attackerSide;
@@ -204,8 +241,12 @@ export class Match {
         height: box.spec.height, x, y,
         damage: result.damage, combo: count, launched: !!result.launched,
         juggled: !!result.juggled, ko: !!result.ko,
+        knockdown: !!result.knockdown, super: box.spec.kind === 'super',
+        throw: box.spec.kind === 'throw',
       });
 
+      // A super is a moment, not a poke: hold the world so the hit is read.
+      if (box.spec.kind === 'super') this.freeze = Math.max(this.freeze, MATCH.superFreezeSeconds);
       this.shake = Math.min(1, 0.25 + box.spec.damage / 26);
       this.lastHit = { by: attackerSide, move: box.spec.name, blocked: false, at: this.phaseTime };
 

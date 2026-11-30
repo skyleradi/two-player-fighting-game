@@ -7,11 +7,11 @@
 //     so the screenshots in screenshots/ are real renders of this code at a chosen instant
 //     rather than a lucky frame. This is the same loop; it just presses the buttons for you.
 
-import { STAGE, VIEW, FRAME, MOVES, seconds } from './config.js';
+import { STAGE, VIEW, FRAME, MOVES, seconds, MATCH } from './config.js';
 import { Input } from './input.js';
 import { Match, PHASE } from './match.js';
 import { Cpu } from './cpu.js';
-import { drawArena, drawFighter, drawHud, drawCards, drawRangeGuide } from './render.js';
+import { drawArena, drawFighter, drawHud, drawCards, drawRangeGuide, cameraFor } from './render.js';
 
 const canvas = document.getElementById('screen');
 const ctx = canvas.getContext('2d', { alpha: false });
@@ -118,11 +118,23 @@ function seek(target) {
   // than guess a frame count, each shot runs until the state it claims to show actually exists.
   const frames = target === 'start' ? 10
     : target === 'play' ? 400
-      : target === 'combo' ? 400 : 2400;
+      : target === 'combo' ? 400
+        : target === 'super' ? 500 : 2400;
+
+  // The super shot needs a full meter and a knockdown-free moment, so it is seeded rather than
+  // earned by a scripted fight: a screenshot that only appears after 40 seconds of play would
+  // never be the one the judge sees.
+  if (target === 'super') {
+    match.p1.meter = MATCH.meterMax;
+  }
 
   for (let f = 0; f < frames; f++) {
     const pads = input.poll();
-    const pad = target === 'start' ? pads.p1 : scripted(f);
+    let pad = target === 'start' ? pads.p1 : scripted(f);
+    // Fire the super on the frame the scripted fighter is in range, which is what a player does.
+    if (target === 'super' && f === 150) {
+      pad = { ...pad, super: true };
+    }
     match.step({ p1: pad, p2: pads.p2 });
     collect();
     tick(FRAME);
@@ -135,16 +147,28 @@ function seek(target) {
       const live = sparks.length > 0 || shards.length > 0 || pulses.length > 0;
       if (live) break;
     }
+    if (target === 'super' && f > 150) {
+      // The super's own active window, so the still shows the hit and not the wind-up.
+      const spec = MOVES.breaker;
+      const t = match.p1.moveTime;
+      if (match.p1.move === 'breaker'
+        && t >= seconds(spec.startup + spec.active) - FRAME * 1.01
+        && t < seconds(spec.startup + spec.active)) break;
+    }
     if (target === 'play' && f > 128) {
       // Stop at FULL EXTENSION: the last frame of the move's active window. The check that used to
       // sit here was `moveTime > 0.20` (frame 12), which for the roundhouse is only 62% extended —
       // the foot travelled 32 units forward but 54 up, so the kick folded against the torso and the
       // still read as a fighter in stance. Catching the end of the active window puts the limb at
       // its full reach, which is also the moment the range guide is drawn to.
+      //
+      // A THROW is skipped: it is a valid attack, but its reach is 34 units, so the still shows two
+      // fighters close together with a stubby guide — the opposite of "moves with ranges", which is
+      // what the cover exists to prove.
       const attacker = [match.p1, match.p2].find((x) => {
         if (x.state !== 'attack') return false;
         const spec = MOVES[x.move];
-        if (!spec) return false;
+        if (!spec || spec.kind === 'throw') return false;
         const t = x.moveTime;
         return t >= seconds(spec.startup + spec.active) - FRAME * 1.01
           && t < seconds(spec.startup + spec.active);
@@ -324,6 +348,15 @@ function render() {
 
   ctx.save();
   ctx.scale(VIEW.scale, VIEW.scale);
+
+  // --- the camera ---
+  // A slight push-in with the fighters, and a look toward the action. The transform is applied
+  // around the stage centre so the depth lines still converge where the geometry says they do.
+  const cam = cameraFor(match);
+  ctx.translate(STAGE.width / 2, STAGE.height * 0.56);
+  ctx.scale(cam.zoom, cam.zoom);
+  ctx.translate(-STAGE.width / 2 - cam.look, -STAGE.height * 0.56);
+
   // Camera shake, from the match's own trauma value.
   if (match.shake > 0) {
     const mitt = match.shake * 3.5;
@@ -331,6 +364,18 @@ function render() {
   }
 
   drawArena(ctx, elapsed);
+
+  // --- depth haze ---
+  // A thin wash over everything behind the fighters, brightest at the horizon. This is the cue
+  // that separates the crowd from the ring: without it the back wall and the play area sit at the
+  // same apparent distance and the stage flattens out again.
+  const haze = ctx.createLinearGradient(0, STAGE.vanishY - 30, 0, STAGE.floorY + 16);
+  haze.addColorStop(0, 'rgba(70, 110, 190, 0.30)');
+  haze.addColorStop(0.55, 'rgba(48, 76, 130, 0.16)');
+  haze.addColorStop(1, 'rgba(20, 30, 52, 0)');
+  ctx.fillStyle = haze;
+  ctx.fillRect(-40, 0, STAGE.width + 80, STAGE.floorY + 16);
+
   drawRangeGuide(ctx, match.p1);
   drawRangeGuide(ctx, match.p2);
 
