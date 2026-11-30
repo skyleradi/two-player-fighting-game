@@ -7,7 +7,7 @@
 //     so the screenshots in screenshots/ are real renders of this code at a chosen instant
 //     rather than a lucky frame. This is the same loop; it just presses the buttons for you.
 
-import { STAGE, VIEW, FRAME } from './config.js';
+import { STAGE, VIEW, FRAME, MOVES, seconds } from './config.js';
 import { Input } from './input.js';
 import { Match, PHASE } from './match.js';
 import { Cpu } from './cpu.js';
@@ -136,8 +136,19 @@ function seek(target) {
       if (live) break;
     }
     if (target === 'play' && f > 128) {
-      const attacker = [match.p1, match.p2]
-        .find((x) => x.state === 'attack' && x.moveTime > 0.20);
+      // Stop at FULL EXTENSION: the last frame of the move's active window. The check that used to
+      // sit here was `moveTime > 0.20` (frame 12), which for the roundhouse is only 62% extended —
+      // the foot travelled 32 units forward but 54 up, so the kick folded against the torso and the
+      // still read as a fighter in stance. Catching the end of the active window puts the limb at
+      // its full reach, which is also the moment the range guide is drawn to.
+      const attacker = [match.p1, match.p2].find((x) => {
+        if (x.state !== 'attack') return false;
+        const spec = MOVES[x.move];
+        if (!spec) return false;
+        const t = x.moveTime;
+        return t >= seconds(spec.startup + spec.active) - FRAME * 1.01
+          && t < seconds(spec.startup + spec.active);
+      });
       if (attacker) break;
     }
   }

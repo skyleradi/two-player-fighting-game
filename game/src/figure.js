@@ -583,8 +583,30 @@ function solve(f, base) {
   if (f.state === 'attack' && f.move !== null) {
     strike = strikePose(f, base, { chestX, chestY, shoulderY, hipX, hipY, dir, groundY });
     if (strike) {
-      if (strike.kind === 'arm') frontArm = strike.arm;
-      else if (strike.kind === 'leg') frontLeg = strike.leg;
+      if (strike.kind === 'arm') {
+        frontArm = strike.arm;
+      } else if (strike.kind === 'leg') {
+        frontLeg = strike.leg;
+        // A KICK IS NOT A PUNCH. When a leg strikes, the arms retract into a tight guard: the
+        // striking leg owns the silhouette, and both arms come back so the read is "kick".
+        // Without this the default front arm stayed extended at the SAME reach as the kick —
+        // measured at roundhouse full extension, the glove sat at x=237 and the boot at x=225,
+        // 11.7 units further out and 7 lower, and frontArm is drawn AFTER frontLeg, so the glove
+        // painted over the boot. The still then read as a jab while its own guide said
+        // "ROUNDHOUSE - HIGH". Pulling the arms back inside the body makes the leg unmistakable.
+        frontArm = {
+          shX: chestX + 9 * dir, shY: shoulderY + 3,
+          elX: chestX + 4 * dir, elY: shoulderY + 16 + guardDrop,
+          haX: chestX - 1 * dir, haY: shoulderY + 3 + guardDrop,
+          handAngle: 0,
+        };
+        backArm = {
+          shX: chestX - 9 * dir, shY: shoulderY + 3,
+          elX: chestX - 12 * dir, elY: shoulderY + 18 + guardDrop,
+          haX: chestX - 6 * dir, haY: shoulderY + 5 + guardDrop,
+          handAngle: 0,
+        };
+      }
     }
   }
 
@@ -640,13 +662,17 @@ function strikePose(f, base, rig) {
     // Foot target: a low kick sweeps at the shin, a mid kick drives at the waist, a high kick
     // comes over at head height.
     const footY = high ? shoulderY - 2 : low ? groundY - 8 : hipY - 2;
-    const footX = hipX + reach * dir;
+    // A high kick has to travel FORWARD as far as it rises. Measured at full extension, the old
+    // geometry put the ankle only 41 units ahead of the hip while lifting it 36, so the leg
+    // folded up against the chest and read as a raised knee rather than a kick. Extending along
+    // the move's own reach is what makes the limb cross the silhouette and read as a strike.
+    const footX = high ? hipX + reach * 1.15 * dir : hipX + reach * dir;
 
     // Knee sits forward and ABOVE the hip-to-foot line for a high kick, and below it for a low
     // one. That offset is the bend, and without it the leg reads as a plank.
     const bendSign = high ? -1 : low ? 1 : -1;
-    const kneeX = hipX + reach * 0.46 * dir;
-    const kneeY = lerp(hipY, footY, 0.5) + bendSign * (high ? 12 : 9);
+    const kneeX = hipX + (footX - hipX) * 0.52;
+    const kneeY = lerp(hipY, footY, 0.46) + bendSign * (high ? 9 : 9);
 
     return {
       kind: 'leg',

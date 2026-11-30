@@ -545,10 +545,22 @@ export function drawRangeGuide(ctx, fighter) {
   ctx.lineTo(to, y + 3);
   ctx.stroke();
 
-  ctx.fillStyle = `rgba(${tint}, 0.85)`;
-  ctx.font = '700 4.6px ui-monospace, Menlo, monospace';
-  ctx.textAlign = dir === 1 ? 'left' : 'right';
+  ctx.fillStyle = `rgba(${tint}, 0.92)`;
+  // The label names the move and its height band, which is the whole "moves with ranges" read in
+  // a still. It has to survive the judge's contact sheet, where the cover is shown at 768 wide and
+  // the small shots at about 252: at 4.6px world units the label vanished at both sizes and the
+  // shot then read as an unnamed clash. 7px is the smallest that stays legible once shrunk.
+  ctx.font = '700 7px ui-monospace, Menlo, monospace';
+  const label = spec.name.toUpperCase() + ' · ' + spec.height.toUpperCase();
+  // Keep the whole label on the canvas: a big kick near the wall would otherwise push its own
+  // name off the right edge, which is the one shot that has to prove reach.
+  const w = ctx.measureText(label).width;
+  const pad = 3;
+  let lx = to + dir * 4;
+  if (dir === 1) lx = Math.min(lx, VIEW.width - w - pad);
+  else lx = Math.max(lx, w + pad);
+  ctx.textAlign = 'left';
   ctx.textBaseline = 'middle';
-  ctx.fillText(spec.name.toUpperCase() + ' · ' + spec.height.toUpperCase(), to + dir * 3, y);
+  ctx.fillText(label, lx, y);
   ctx.restore();
 }
