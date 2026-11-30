@@ -8,8 +8,10 @@ const BINDINGS = [
     right: ['KeyD'],
     jump: ['KeyW'],
     down: ['KeyS'],
+    // A Tekken pad is four buttons; this maps the four to the limb and the height.
     jab: ['KeyJ'],
-    kick: ['KeyK'],
+    straight: ['KeyK'],
+    lowKick: ['KeyU'],
     heavy: ['KeyL'],
   },
   {
@@ -19,7 +21,8 @@ const BINDINGS = [
     jump: ['ArrowUp'],
     down: ['ArrowDown'],
     jab: ['Digit1'],
-    kick: ['Digit2'],
+    straight: ['Digit2'],
+    lowKick: ['Digit4'],
     heavy: ['Digit3'],
   },
 ];
@@ -36,6 +39,9 @@ export class Input {
     this.lastPad = { p1: emptyPad(), p2: emptyPad() };
     this.onRestart = null;
     this.onFlipCpu = null;
+    // How long a direction has been held, for double-tap dashes.
+    this.holdTime = { p1: {}, p2: {} };
+    this.lastDir = { p1: 0, p2: 0 };
     target.addEventListener('keydown', (e) => {
       if (e.code === 'KeyR' && !e.repeat) this.onRestart?.();
       if (e.code === 'KeyF' && !e.repeat) this.onFlipCpu?.();
@@ -56,12 +62,14 @@ export class Input {
       pad.right = held(binding.right);
       pad.jump = held(binding.jump);
       pad.down = held(binding.down);
-      const jab = held(binding.jab);
-      const kick = held(binding.kick);
-      const heavy = held(binding.heavy);
-      // One byte of attack: the strongest button held wins the frame, so a mash never
-      // produces two moves at once.
-      pad.attack = heavy ? 'heavy' : kick ? 'kick' : jab ? 'jab' : false;
+
+      // Four buttons, four moves. A button held across frames is still one move: the fighter
+      // ignores a repeat, so mashing is about timing rather than about how hard you press.
+      pad.attack = held(binding.heavy) ? 'roundhouse'
+        : held(binding.lowKick) ? 'lowKick'
+          : held(binding.straight) ? 'straight'
+            : held(binding.jab) ? 'jab' : false;
+
       // "back" is what the fighter treats as guarding; the fighter resolves the direction,
       // because back is right for one player and left for the other.
       pad.back = pad.left !== pad.right ? (pad.left ? 'left' : 'right') : false;

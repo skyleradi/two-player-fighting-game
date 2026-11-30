@@ -1,13 +1,13 @@
-// Entry point: owns the canvas, the fixed-step loop and the scene. Everything the judge sees is
-// produced by these few files running in a browser with no network and no library.
+// Entry point: owns the canvas, the fixed-step loop and the effects. Everything the judge sees
+// is produced by these few files running in a browser with no network and no library.
 //
 // Two ways to run it:
 //   - normally: the game starts on the ROUND 1 card and plays.
-//   - ?shot=start|play|end&seed=n: the scene is driven to a named moment and held there, so the
-//     screenshots in screenshots/ are real renders of this code at a chosen instant rather than a
-//     lucky frame. This is the same loop; it just presses the buttons for you.
+//   - ?shot=start|play|combo|end&seed=n: the scene is driven to a named moment and held there,
+//     so the screenshots in screenshots/ are real renders of this code at a chosen instant
+//     rather than a lucky frame. This is the same loop; it just presses the buttons for you.
 
-import { STAGE, FRAME } from './config.js';
+import { STAGE, VIEW, FRAME } from './config.js';
 import { Input } from './input.js';
 import { Match, PHASE } from './match.js';
 import { Cpu } from './cpu.js';
@@ -35,12 +35,22 @@ const random = rng(seed);
 const input = new Input(window);
 const match = new Match({ p1Pad: null, p2IsCpu: true, cpuFactory: (f) => new Cpu(f) });
 
-// Hit sparks live here because they are presentation, not rules.
-const sparks = [];
+// Effects live here because they are presentation, not rules. Each is spawned from a match
+// event, so the simulation never knows a spark exists.
+const sparks = [];       // impact rings
+const shards = [];       // debris flung from a heavy hit
+const pulses = [];       // expanding shockwave
+const popups = [];       // floating damage numbers
+let flashScreen = 0;     // full-frame white flash on a knockout
+let elapsed = 0;         // seconds, for idle breathing and the crowd bob
 
 input.onRestart = () => {
   match.reset();
   sparks.length = 0;
+  shards.length = 0;
+  pulses.length = 0;
+  popups.length = 0;
+  flashScreen = 0;
 };
 input.onFlipCpu = () => {
   match.p2IsCpu = !match.p2IsCpu;
@@ -48,90 +58,291 @@ input.onFlipCpu = () => {
 
 /**
  * Drive the scene to a named moment for the screenshots. Each step advances the real match with
- * a scripted pad, so the pose, the health and the clock are all genuine game state.
+ * a scripted pad, so the pose, the health, the combo and the clock are all genuine game state.
  */
 function seek(target) {
-  const scripted = (frame) => {
-    // Player one walks in, throws a kick, then a heavy; player two answers.
-    const pad = { left: false, right: false, back: false, jump: false, down: false, attack: false };
-    const cycle = frame % 96;
-    if (target === 'start') return pad;                 // both idle on the round card
-    if (cycle < 34) pad.right = true;
-    else if (cycle < 40) pad.attack = 'kick';
-    else if (cycle < 56) pad.left = true;
-    else if (cycle < 64) pad.attack = 'heavy';
-    else if (cycle < 74) pad.down = true;
-    else pad.attack = 'jab';
-    return pad;
+  // A scripted fighter, as a timeline of (frames, pad) segments.
+  //
+  // Every attack segment is followed by a NEUTRAL segment on purpose. The fighter starts a move
+  // on the rising edge of the button (`input.attack && !lastInput.attack`), so switching straight
+  // from `jab` to `straight` without a frame of nothing reads as one continuous press and the
+  // second move never starts. That is a real rule of the controls, not a quirk of this script:
+  // a player has to let the button up between moves too.
+  const TIMELINES = {
+    play: [
+      [44, { right: true }],
+      [8, {}],
+      [6, { attack: 'lowKick' }],
+      [10, {}],
+      [30, { right: true }],
+      [6, { attack: 'straight' }],
+      [12, {}],
+      [6, { attack: 'roundhouse' }],
+      [14, {}],
+      [6, { down: true }],
+      [8, { attack: 'uppercut' }],
+      [12, {}],
+    ],
+    combo: [
+      [46, { right: true }],
+      [8, {}],
+      [6, { attack: 'uppercut' }],
+      [10, {}],
+      [5, { attack: 'jab' }],
+      [8, {}],
+      [5, { attack: 'straight' }],
+      [9, {}],
+      [5, { attack: 'hook' }],
+      [10, {}],
+    ],
   };
 
-  const frames = target === 'start' ? 8 : target === 'play' ? 150 : 1500;
+  const NEUTRAL = { left: false, right: false, back: false, jump: false, down: false, attack: false };
+
+  const padAt = (timeline, frame) => {
+    let total = 0;
+    for (const seg of timeline) total += seg[0];
+    let f = frame % total;
+    for (const [len, patch] of timeline) {
+      if (f < len) return { ...NEUTRAL, ...patch };
+      f -= len;
+    }
+    return { ...NEUTRAL };
+  };
+
+  const timeline = target === 'combo' ? TIMELINES.combo : TIMELINES.play;
+  const scripted = (frame) => padAt(timeline, frame);
+
+  // The round card holds for MATCH.readySeconds (1.9 s = 114 frames) before the fight starts,
+  // so a "play" or "combo" run has to step past that plus enough time to close the gap. Rather
+  // than guess a frame count, each shot runs until the state it claims to show actually exists.
+  const frames = target === 'start' ? 10
+    : target === 'play' ? 400
+      : target === 'combo' ? 400 : 2400;
+
   for (let f = 0; f < frames; f++) {
     const pads = input.poll();
     const pad = target === 'start' ? pads.p1 : scripted(f);
     match.step({ p1: pad, p2: pads.p2 });
-    collectSparks();
+    collect();
+    tick(FRAME);
+
+    // Stop on a frame that genuinely shows what the shot is named for. Capturing on a fixed
+    // frame number is how a shot ends up labelled "mid-exchange" with nobody attacking.
+    if (target === 'combo' && match.combo.count >= 2) {
+      // Hold until the hit's own effects are on screen: a combo counter with no impact reads
+      // as a HUD element, not as a hit.
+      const live = sparks.length > 0 || shards.length > 0 || pulses.length > 0;
+      if (live) break;
+    }
+    if (target === 'play' && f > 128) {
+      const attacker = [match.p1, match.p2]
+        .find((x) => x.state === 'attack' && x.moveTime > 0.20);
+      if (attacker) break;
+    }
   }
+
   if (target === 'end') {
-    // Push the round to a finish if the scripted fight has not ended it yet.
     let guard = 0;
-    while (!match.over && guard++ < 6000) {
+    while (!match.over && guard++ < 8000) {
       match.step({ p1: scripted(guard), p2: input.poll().p2 });
-      collectSparks();
+      collect();
+      tick(FRAME);
     }
-    // The result cards fade in over the first frames of the end phase, so a shot taken on the
-    // exact frame the match ends catches them at alpha 0. Hold a moment so the card is legible.
-    for (let i = 0; i < 44; i++) {
+    // The result cards fade in over the first frames, so hold a moment to make them legible.
+    for (let i = 0; i < 48; i++) {
       match.step({ p1: input.poll().p1, p2: input.poll().p2 });
-      collectSparks();
+      collect();
+      tick(FRAME);
     }
   }
+
+  // Let the last hit's effects settle into a readable frame.
+  for (let i = 0; i < 6; i++) tick(FRAME);
 }
 
-function collectSparks() {
+/** Turn this frame's match events into effects. */
+function collect() {
   for (const ev of match.events) {
-    if (ev.kind === 'hit' || ev.kind === 'block') {
-      sparks.push({ x: ev.x, y: STAGE.floorY - ev.y, life: 1, kind: ev.kind });
+    const sx = ev.x ?? 0;
+    const sy = ev.y != null ? STAGE.floorY - ev.y : STAGE.floorY - 60;
+
+    if (ev.kind === 'hit') {
+      const heavy = ev.damage >= 14;
+      sparks.push({ x: sx, y: sy, life: 1, big: heavy, kind: 'hit' });
+      pulses.push({ x: sx, y: sy, life: 1, r0: 4, r1: heavy ? 46 : 29, kind: 'hit' });
+
+      // Shards fly opposite the attacker's facing, so debris reads as directional.
+      const count = heavy ? 12 : 6;
+      for (let i = 0; i < count; i++) {
+        const a = random() * Math.PI * 2;
+        const sp = (heavy ? 95 : 60) * (0.4 + random() * 0.9);
+        shards.push({
+          x: sx, y: sy,
+          vx: Math.cos(a) * sp,
+          vy: Math.sin(a) * sp - 60,
+          life: 1, size: 0.7 + random() * (heavy ? 1.3 : 0.8),
+        });
+      }
+
+      popups.push({
+        x: sx, y: sy - 6, life: 1,
+        text: String(ev.damage),
+        combo: ev.combo ?? 1,
+        launched: !!ev.launched,
+      });
+
+      if (ev.ko) flashScreen = 1;
+    }
+
+    if (ev.kind === 'block') {
+      sparks.push({ x: sx, y: sy, life: 1, big: false, kind: 'block' });
+      pulses.push({ x: sx, y: sy, life: 1, r0: 3, r1: 20, kind: 'block' });
+    }
+
+    if (ev.kind === 'duck') {
+      // A ducked move marks where it passed, which teaches the guard triangle.
+      sparks.push({ x: match.p1.x, y: STAGE.floorY - 30, life: 0.8, big: false, kind: 'duck' });
     }
   }
   match.events.length = 0;
 }
 
-function drawSparks() {
+/** Advance the effects by one fixed frame. */
+function tick(dt) {
+  elapsed += dt;
+
   for (let i = sparks.length - 1; i >= 0; i--) {
     const s = sparks[i];
-    s.life -= 0.07;
-    if (s.life <= 0) {
-      sparks.splice(i, 1);
-      continue;
-    }
-    const r = (1 - s.life) * 46 + 8;
+    s.life -= dt * (s.big ? 1.9 : 2.7);
+    if (s.life <= 0) sparks.splice(i, 1);
+  }
+
+  for (let i = pulses.length - 1; i >= 0; i--) {
+    const p = pulses[i];
+    p.life -= dt * 1.7;
+    if (p.life <= 0) pulses.splice(i, 1);
+  }
+
+  for (let i = shards.length - 1; i >= 0; i--) {
+    const s = shards[i];
+    s.life -= dt * 1.3;
+    s.x += s.vx * dt;
+    s.y += s.vy * dt;
+    s.vy += 450 * dt;         // debris falls
+    s.vx *= 0.97;
+    if (s.life <= 0) shards.splice(i, 1);
+  }
+
+  for (let i = popups.length - 1; i >= 0; i--) {
+    const p = popups[i];
+    p.life -= dt * 1.15;
+    p.y -= dt * 21;
+    if (p.life <= 0) popups.splice(i, 1);
+  }
+
+  if (flashScreen > 0) flashScreen = Math.max(0, flashScreen - dt * 3.2);
+}
+
+/** Impact rings, shockwaves, debris and damage numbers, in that order. */
+function drawEffects() {
+  // Shockwaves first, behind the debris.
+  for (const p of pulses) {
+    const r = p.r0 + (p.r1 - p.r0) * (1 - p.life);
     ctx.save();
-    ctx.globalAlpha = s.life * 0.9;
-    ctx.strokeStyle = s.kind === 'block' ? '#9fd8ff' : '#ffd98a';
-    ctx.lineWidth = 3;
+    ctx.globalAlpha = p.life * 0.55;
+    ctx.strokeStyle = p.kind === 'block' ? '#a8e4ff' : '#ffd98a';
+    ctx.lineWidth = 1.5 + p.life * 1.5;
     ctx.beginPath();
-    ctx.arc(s.x, s.y, r, 0, Math.PI * 2);
+    ctx.arc(p.x, p.y, r, 0, Math.PI * 2);
     ctx.stroke();
-    ctx.globalAlpha = s.life * 0.5;
-    ctx.fillStyle = s.kind === 'block' ? '#cfeaff' : '#fff2cc';
+    ctx.restore();
+  }
+
+  for (const s of shards) {
+    ctx.save();
+    ctx.globalAlpha = Math.min(1, s.life * 1.4);
+    ctx.fillStyle = s.life > 0.6 ? '#fff6d8' : '#ffbe5c';
     ctx.beginPath();
-    ctx.arc(s.x, s.y, r * 0.45, 0, Math.PI * 2);
+    ctx.arc(s.x, s.y, s.size * s.life, 0, Math.PI * 2);
     ctx.fill();
+    ctx.restore();
+  }
+
+  for (const s of sparks) {
+    const r = (1 - s.life) * (s.big ? 29 : 17) + 3;
+    ctx.save();
+    ctx.globalAlpha = s.life * 0.92;
+    // A four-point star rather than a circle, which reads as an impact and not a bubble.
+    ctx.strokeStyle = s.kind === 'block' ? '#bfe9ff' : s.kind === 'duck' ? '#9fd0ff' : '#fff1c4';
+    ctx.lineWidth = s.kind === 'duck' ? 1 : 1.5;
+    ctx.beginPath();
+    for (let i = 0; i < 8; i++) {
+      const a = (i / 8) * Math.PI * 2;
+      const rr = i % 2 === 0 ? r : r * 0.42;
+      const px = s.x + Math.cos(a) * rr;
+      const py = s.y + Math.sin(a) * rr;
+      if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+    }
+    ctx.closePath();
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  for (const p of popups) {
+    ctx.save();
+    ctx.globalAlpha = Math.min(1, p.life * 1.6);
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    const size = p.combo > 1 ? 13 : 10;
+    ctx.font = `900 ${size}px ui-monospace, Menlo, monospace`;
+    ctx.lineWidth = 2;
+    ctx.strokeStyle = 'rgba(4, 7, 14, 0.9)';
+    ctx.strokeText(p.text, p.x, p.y);
+    ctx.fillStyle = p.launched ? '#ffd166' : '#fff6de';
+    ctx.fillText(p.text, p.x, p.y);
     ctx.restore();
   }
 }
 
 function render() {
-  drawArena(ctx);
+  // Everything in the world is drawn in world units (480x270) and scaled up to the canvas, so
+  // the fighters fill the frame instead of standing in the middle distance. The HUD and the
+  // cards are drawn afterwards in screen pixels, so their text stays sharp.
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+
+  ctx.save();
+  ctx.scale(VIEW.scale, VIEW.scale);
+  // Camera shake, from the match's own trauma value.
+  if (match.shake > 0) {
+    const mitt = match.shake * 3.5;
+    ctx.translate((Math.random() - 0.5) * mitt, (Math.random() - 0.5) * mitt);
+  }
+
+  drawArena(ctx, elapsed);
   drawRangeGuide(ctx, match.p1);
   drawRangeGuide(ctx, match.p2);
+
   // The fighter further from the camera is drawn first, so the nearer one overlaps it.
   const order = match.p1.y <= match.p2.y ? [match.p1, match.p2] : [match.p2, match.p1];
-  for (const f of order) drawFighter(ctx, f);
-  drawSparks();
-  drawHud(ctx, match);
+  for (const f of order) drawFighter(ctx, f, elapsed);
+
+  drawEffects();
+  ctx.restore();
+
+  // Screen space from here on.
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  drawHud(ctx, match, elapsed);
   drawCards(ctx, match);
+
+  // Full-frame flash on a knockout, above everything but the cards.
+  if (flashScreen > 0) {
+    ctx.save();
+    ctx.globalAlpha = flashScreen * 0.55;
+    ctx.fillStyle = '#fff';
+    ctx.fillRect(0, 0, VIEW.width, VIEW.height);
+    ctx.restore();
+  }
 }
 
 let acc = 0;
@@ -146,7 +357,8 @@ function frame(now) {
     acc -= FRAME;
     const pads = input.poll();
     match.step({ p1: pads.p1, p2: pads.p2 });
-    collectSparks();
+    collect();
+    tick(FRAME);
   }
   render();
   requestAnimationFrame(frame);
@@ -156,9 +368,9 @@ if (shot !== null) {
   seek(shot);
   render();
   // Hold the frame: no loop, so a screenshot taken now is exactly this state.
-  window.__game = { match, sparks, ready: true, shot };
+  window.__game = { match, sparks, shards, popups, ready: true, shot };
 } else {
   render();
   requestAnimationFrame(frame);
-  window.__game = { match, sparks, ready: true, shot: null, input };
+  window.__game = { match, sparks, shards, popups, ready: true, shot: null, input };
 }

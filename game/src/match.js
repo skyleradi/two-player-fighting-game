@@ -1,9 +1,13 @@
 // The match: two fighters, rounds, and a winner. A round ends on a knockout or on the round
 // clock; the match ends when someone takes `roundsToWin` rounds. This file owns the rules, so
 // the renderer only ever draws the state it is handed.
+//
+// It also owns the things a fighting game is felt through rather than read: the combo counter,
+// the impact freeze, and the sound cues. Each is emitted as an event so presentation stays out
+// of the simulation.
 
 import { MATCH } from './config.js';
-import { Fighter, separate } from './fighter.js';
+import { Fighter, separate, hitstopSeconds } from './fighter.js';
 
 export const PHASE = {
   ready: 'ready',     // "ROUND 1 / FIGHT" cards
@@ -15,20 +19,14 @@ export const PHASE = {
 export class Match {
   constructor({ p1Pad, p2IsCpu, cpuFactory }) {
     this.p1 = new Fighter({
-      side: 'p1',
-      name: 'P1',
-      x: 340,
-      facing: 1,
-      controls: p1Pad,
-      colors: { trim: '#57d9ff', deep: '#1b6f8c', skin: '#f2c9a0', accent: '#a8f0ff' },
+      side: 'p1', name: 'KAZE', x: 180, facing: 1, controls: p1Pad,
+      colors: { trim: '#3fd2ff', deep: '#0d4a63', skin: '#f0c39a', accent: '#b6f3ff',
+        hair: '#1a2233', cloth: '#16324a', glove: '#2a8fb8', boot: '#0f2739' },
     });
     this.p2 = new Fighter({
-      side: 'p2',
-      name: 'P2',
-      x: 620,
-      facing: -1,
-      controls: null,
-      colors: { trim: '#ff8a4c', deep: '#8c3f1b', skin: '#e8b48a', accent: '#ffd7a8' },
+      side: 'p2', name: 'RAZE', x: 300, facing: -1, controls: null,
+      colors: { trim: '#ff5f3d', deep: '#6d1f0d', skin: '#dfa878', accent: '#ffc9a3',
+        hair: '#2a1208', cloth: '#5c1d10', glove: '#c44226', boot: '#3a1208' },
     });
     this.p2IsCpu = p2IsCpu;
     this.cpu = cpuFactory ? cpuFactory(this.p2) : null;
@@ -43,14 +41,17 @@ export class Match {
     this.clock = MATCH.roundSeconds;
     this.winner = null;          // 'p1' | 'p2' | 'draw'
     this.roundWinner = null;
-    this.lastHit = null;         // { by, move, at } for the hit spark and the HUD
+    this.lastHit = null;
     this.events = [];
+    this.combo = { side: null, count: 0, damage: 0, at: 0 };
+    this.announce = null;        // { text, sub, at, kind } for the renderer's banner
+    this.shake = 0;
     this.newRound();
   }
 
   newRound() {
-    this.p1.reset(340, 1);
-    this.p2.reset(620, -1);
+    this.p1.reset(180, 1);
+    this.p2.reset(300, -1);
     this.cpu?.reset();
     this.clock = MATCH.roundSeconds;
     this.phase = PHASE.ready;
@@ -58,6 +59,8 @@ export class Match {
     this.roundWinner = null;
     this.lastHit = null;
     this.events.length = 0;
+    this.combo = { side: null, count: 0, damage: 0, at: 0 };
+    this.shake = 0;
   }
 
   get over() {
@@ -70,12 +73,18 @@ export class Match {
    */
   step(pads) {
     this.phaseTime += 1 / 60;
+    if (this.shake > 0) this.shake = Math.max(0, this.shake - 1 / 60 * 2.4);
 
+    // The combo counter expires on its own clock, so a juggle that ends reads as finished even
+    // if the second hit never came.
+    if (this.combo.count > 0 && this.phaseTime - this.combo.at > MATCH.comboWindow) {
+      this.combo = { side: null, count: 0, damage: 0, at: 0 };
+    }
     if (this.phase === PHASE.ready) {
-      // Fighters hold still for the round card, then the round starts.
       if (this.phaseTime >= MATCH.readySeconds) {
         this.phase = PHASE.fight;
         this.phaseTime = 0;
+        this.events.push({ kind: 'announce', text: 'FIGHT', weight: 'big' });
       }
       this.p1.step(this.still(), this.p2);
       this.p2.step(this.still(), this.p1);
@@ -115,10 +124,6 @@ export class Match {
       }
       return;
     }
-
-    if (this.phase === PHASE.matchEnd && this.phaseTime >= MATCH.endSeconds) {
-      this.winner = this.wins.p1 > this.wins.p2 ? 'p1' : this.wins.p2 > this.wins.p1 ? 'p2' : 'draw';
-    }
   }
 
   /** A pad with nothing pressed, for the round card and the end cards. */
@@ -146,8 +151,8 @@ export class Match {
   }
 
   /**
-   * Walk both hitboxes once. A move lands at most once per activation, and a guard absorbs it
-   * for chip damage, which is what makes a blocked heavy worse than a landed jab.
+   * Walk both hitboxes once. A move lands at most once per activation, and the defender's guard
+   * is asked what it does about that move's HEIGHT — which is the whole guard game.
    */
   resolveHits() {
     for (const [attacker, defender, attackerSide, defenderSide] of [
@@ -163,23 +168,61 @@ export class Match {
       if (!overlapX || !overlapY) continue;
 
       attacker.hasHit = true;
-      // A crouching defender ducks under a standing heavy, which is the reason to crouch.
-      const ducksUnder = defender.crouching && box.spec.height > 0.66;
-      if (ducksUnder) {
-        this.events.push({ kind: 'whiff', by: attackerSide });
+      const guard = defender.guardAgainst(box.spec);
+
+      // A duck is a whiff that still cost the attacker their recovery. Emit it so the HUD can
+      // say "DUCKED" and the player learns the guard triangle exists.
+      if (guard === 'duck') {
+        this.events.push({ kind: 'duck', by: attackerSide, move: box.spec.name });
+        this.heldHitFreeze(attacker, defender, box.spec, 0.4);
         continue;
       }
-      const blocked = defender.blocking && !defender.airborne;
-      defender.takeHit(box.spec, blocked, attacker.facing);
+
+      const result = defender.takeHit(box.spec, guard, attacker.facing);
+      this.heldHitFreeze(attacker, defender, box.spec, guard === 'block' ? 0.55 : 1);
+
+      const x = (box.left + box.right) / 2;
+      const y = (box.bottom + box.top) / 2;
+
+      if (result.blocked) {
+        this.events.push({
+          kind: 'block', by: attackerSide, move: box.spec.name,
+          height: box.spec.height, x, y, chip: result.chip,
+        });
+        this.combo = { side: null, count: 0, damage: 0, at: 0 };
+        continue;
+      }
+
+      // A clean hit extends the combo for the attacker.
+      const sameSide = this.combo.side === attackerSide;
+      const count = sameSide ? this.combo.count + 1 : 1;
+      const damage = sameSide ? this.combo.damage + result.damage : result.damage;
+      this.combo = { side: attackerSide, count, damage, at: this.phaseTime };
+
       this.events.push({
-        kind: blocked ? 'block' : 'hit',
-        by: attackerSide,
-        move: box.spec.name,
-        x: (box.left + box.right) / 2,
-        y: (box.bottom + box.top) / 2,
+        kind: 'hit', by: attackerSide, move: box.spec.name,
+        height: box.spec.height, x, y,
+        damage: result.damage, combo: count, launched: !!result.launched,
+        juggled: !!result.juggled, ko: !!result.ko,
       });
-      this.lastHit = { by: attackerSide, move: box.spec.name, blocked, at: performance.now() };
+
+      this.shake = Math.min(1, 0.25 + box.spec.damage / 26);
+      this.lastHit = { by: attackerSide, move: box.spec.name, blocked: false, at: this.phaseTime };
+
+      if (result.ko) {
+        this.events.push({ kind: 'ko', by: attackerSide, x, y });
+      }
     }
+  }
+
+  /**
+   * Impact freeze. Both fighters stop for the move's hitstop so the contact reads as a moment
+   * rather than a frame that went past. Scaled so a blocked hit freezes less than a clean one.
+   */
+  heldHitFreeze(attacker, defender, spec, scale) {
+    const freeze = hitstopSeconds(spec) * scale;
+    attacker.hitstop = Math.max(attacker.hitstop, freeze);
+    defender.hitstop = Math.max(defender.hitstop, freeze);
   }
 
   endRound() {
@@ -193,6 +236,7 @@ export class Match {
       : this.p1.health > this.p2.health ? 'p1' : 'p2';
     if (this.roundWinner === 'p1') this.wins.p1 += 1;
     if (this.roundWinner === 'p2') this.wins.p2 += 1;
+    this.combo = { side: null, count: 0, damage: 0, at: 0 };
     this.p1.step(this.still(), this.p2);
     this.p2.step(this.still(), this.p1);
     this.phase = PHASE.roundEnd;

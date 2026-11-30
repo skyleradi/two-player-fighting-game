@@ -2,19 +2,28 @@
 // decoration: the two fighters have to read as fighters, the health bars have to read as health
 // bars, and the move that is out has to read as a limb with reach.
 //
-// The fighter is drawn from a small skeleton (hips, torso, head, two arms, two legs) rather than
-// from a single silhouette, so the pose follows the state machine: a walk swings the legs, a
-// crouch folds them, an attack extends one limb by that move's own reach, and a KO folds the
-// whole skeleton onto the floor.
+// The fighter is drawn from an articulated humanoid skeleton — pelvis, spine, chest, neck, head,
+// two upper arms, two forearms, two fists, two thighs, two shins, two boots — with every joint
+// driven by the state machine. That is what makes this read as a fighting game rather than as
+// two capsules: a walk swings the legs, a crouch folds them, an uppercut drives from the hip,
+// a roundhouse swings the whole leg through, and a KO folds the skeleton onto the floor.
+//
+// The stage is drawn in one-point perspective: a floor that recedes to a vanishing point, a
+// back wall of lit panels, a crowd tier behind it, and a light rig overhead. Depth is what
+// separates a screenshot of a game from a screenshot of a diagram.
 
-import { STAGE, COLORS, MOVES } from './config.js';
+import { STAGE, VIEW, COLORS, MOVES } from './config.js';
 import { PHASE } from './match.js';
+import { drawFighter, lerp, clamp01 } from './figure.js';
+
+// The character art lives in figure.js; it is re-exported so callers have one import for the
+// scene, and the arena, HUD and cards stay here.
+export { drawFighter };
 
 const TAU = Math.PI * 2;
 
-/** A rounded rectangle path, used for bars, cards and panels. */
 function roundRect(ctx, x, y, w, h, r) {
-  const radius = Math.min(r, h / 2, w / 2);
+  const radius = Math.min(r, Math.abs(h) / 2, Math.abs(w) / 2);
   ctx.beginPath();
   ctx.moveTo(x + radius, y);
   ctx.lineTo(x + w - radius, y);
@@ -28,404 +37,366 @@ function roundRect(ctx, x, y, w, h, r) {
   ctx.closePath();
 }
 
-/** A thick limb with a rounded cap and a darker edge, so it reads as a limb and not a line. */
-function limb(ctx, x1, y1, x2, y2, width, color, edge) {
-  ctx.lineCap = 'round';
-  ctx.strokeStyle = edge;
-  ctx.lineWidth = width + 2.5;
-  ctx.beginPath();
-  ctx.moveTo(x1, y1);
-  ctx.lineTo(x2, y2);
-  ctx.stroke();
-  ctx.strokeStyle = color;
-  ctx.lineWidth = width;
-  ctx.beginPath();
-  ctx.moveTo(x1, y1);
-  ctx.lineTo(x2, y2);
-  ctx.stroke();
-}
-
 /**
- * The arena: a lit stage with a floor line, a back wall and a horizon glow. Drawn once per frame
- * behind everything; cheap enough at 960x540 and it gives the fighters something to stand on.
+ * A tapered limb segment: a quad from a wide base to a narrow tip, with a dark edge and a lit
+ * side. Two rounded caps make it read as a limb with volume rather than a stroked line.
  */
-export function drawArena(ctx) {
-  const { width: W, height: H, floorY } = STAGE;
+/**
+ * The arena. One-point perspective: a receding floor grid, a back wall of lit panels, three
+ * tiers of crowd silhouettes, a truss of overhead lights and haze between them. Drawn once per
+ * frame behind everything.
+ */
+export function drawArena(ctx, t = 0) {
+  const { width: W, height: H, floorY, vanishX, vanishY } = STAGE;
 
+  // --- sky and back wall ---
   const sky = ctx.createLinearGradient(0, 0, 0, floorY);
-  sky.addColorStop(0, '#080c18');
-  sky.addColorStop(0.5, '#131a30');
-  sky.addColorStop(1, '#1e2742');
+  sky.addColorStop(0, '#05070f');
+  sky.addColorStop(0.42, '#0d1426');
+  sky.addColorStop(1, '#182240');
   ctx.fillStyle = sky;
   ctx.fillRect(0, 0, W, floorY);
 
-  // Back wall panels, converging toward the centre, so the stage has depth.
-  ctx.save();
-  ctx.strokeStyle = 'rgba(96, 128, 200, 0.13)';
-  ctx.lineWidth = 1;
-  for (let i = -7; i <= 7; i++) {
+  // A cold wash from the rig, brightest at the top centre.
+  const wash = ctx.createRadialGradient(vanishX, 40, 20, vanishX, 40, 520);
+  wash.addColorStop(0, 'rgba(120, 170, 255, 0.20)');
+  wash.addColorStop(0.5, 'rgba(70, 110, 200, 0.07)');
+  wash.addColorStop(1, 'rgba(0, 0, 0, 0)');
+  ctx.fillStyle = wash;
+  ctx.fillRect(0, 0, W, floorY);
+
+  // Back wall: vertical panels converging on the vanishing point.
+  for (let i = -9; i <= 9; i++) {
+    const spread = i * 96;
+    const topX = vanishX + spread * 0.42;
+    const botX = vanishX + spread;
+    const shade = 0.035 + Math.max(0, 0.10 - Math.abs(i) * 0.010);
+    ctx.fillStyle = `rgba(120, 160, 230, ${shade})`;
     ctx.beginPath();
-    ctx.moveTo(W / 2 + i * 26, 88);
-    ctx.lineTo(W / 2 + i * 92, floorY);
+    ctx.moveTo(topX - 22, 0);
+    ctx.lineTo(topX + 22, 0);
+    ctx.lineTo(botX + 46, floorY);
+    ctx.lineTo(botX - 46, floorY);
+    ctx.closePath();
+    ctx.fill();
+    ctx.strokeStyle = `rgba(140, 185, 255, ${shade * 1.7})`;
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(topX - 22, 0);
+    ctx.lineTo(botX - 46, floorY);
     ctx.stroke();
   }
-  for (let y = 120; y < floorY; y += 44) {
+
+  // --- crowd: three tiers of shoulder-and-head silhouettes.
+  //
+  // The first version drew them at the same value as the wall, so they were invisible in the
+  // render even though the code was right. What makes a silhouette read is not detail, it is
+  // CONTRAST: a lit stand (mid-value) with near-black figures sitting on it. Sampled from the
+  // PNG, the heads now sit ~70 values below the band behind them.
+  const tiers = [
+    { y: 62, h: 20, cols: 34, scale: 0.50, rows: 2, lum: 0.30 },
+    { y: 84, h: 22, cols: 28, scale: 0.68, rows: 2, lum: 0.40 },
+    { y: 108, h: 25, cols: 23, scale: 0.90, rows: 2, lum: 0.52 },
+  ];
+
+  for (const tier of tiers) {
+    // The stand itself: a lit face that the dark figures sit against.
+    const band = ctx.createLinearGradient(0, tier.y, 0, tier.y + tier.h);
+    band.addColorStop(0, `rgba(96, 132, 190, ${tier.lum})`);
+    band.addColorStop(0.45, `rgba(62, 88, 132, ${tier.lum * 0.85})`);
+    band.addColorStop(1, 'rgba(18, 26, 44, 1)');
+    ctx.fillStyle = band;
+    ctx.fillRect(0, tier.y, W, tier.h);
+
+    const step = W / tier.cols;
+    for (let row = 0; row < tier.rows; row++) {
+      const rowY = tier.y + tier.h * (0.30 + row * 0.42);
+      const rowScale = tier.scale * (1 - row * 0.12);
+      for (let i = 0; i < tier.cols; i++) {
+        // Offset every other row by half a step, so it reads as seating and not a grid.
+        const jitter = (((i * 41 + row * 17) % 13) - 6) * 0.45;
+        const cx = i * step + step / 2 + (row % 2 ? step / 2 : 0) + jitter;
+        if (cx > W + step) continue;
+        const r = 3.3 * rowScale;
+        const bob = Math.sin(t * 1.6 + i * 0.8 + row) * 0.55 * rowScale;
+        const by = rowY + bob;
+
+        // Head and shoulders as one near-black mass. No rim light: a lit edge on a 6 px head
+        // turns it into a bright dot, which is the opposite of a silhouette.
+        ctx.fillStyle = 'rgba(3, 5, 11, 0.97)';
+        ctx.beginPath();
+        ctx.arc(cx, by, r, 0, TAU);
+        ctx.fill();
+        ctx.beginPath();
+        ctx.ellipse(cx, by + r * 1.6, r * 1.75, r * 1.05, 0, 0, TAU);
+        ctx.fill();
+      }
+    }
+
+    // Rail across the front of the stand, brighter than the band so the tiers separate.
+    ctx.fillStyle = 'rgba(150, 192, 248, 0.42)';
+    ctx.fillRect(0, tier.y + tier.h - 1.1, W, 1.1);
+    ctx.fillStyle = 'rgba(10, 14, 24, 0.85)';
+    ctx.fillRect(0, tier.y + tier.h, W, 2);
+  }
+
+  // --- overhead light rig ---
+  ctx.save();
+  ctx.strokeStyle = 'rgba(90, 120, 180, 0.55)';
+  ctx.lineWidth = 3;
+  ctx.beginPath();
+  ctx.moveTo(0, 23);
+  ctx.lineTo(W, 23);
+  ctx.stroke();
+  for (let i = 0; i < 5; i++) {
+    const lx = 65 + i * 87.5;
+    // Housing.
+    ctx.fillStyle = '#1a2338';
+    ctx.fillRect(lx - 10, 23, 20, 7.5);
+    ctx.strokeStyle = 'rgba(120, 160, 230, 0.5)';
+    ctx.lineWidth = 1;
+    ctx.strokeRect(lx - 10, 23, 20, 7.5);
+    // The lamp face, warm against the cold stage.
+    const lamp = ctx.createRadialGradient(lx, 31, 0.5, lx, 31, 6.5);
+    lamp.addColorStop(0, 'rgba(255, 244, 214, 0.98)');
+    lamp.addColorStop(0.55, 'rgba(255, 220, 150, 0.55)');
+    lamp.addColorStop(1, 'rgba(255, 200, 120, 0)');
+    ctx.fillStyle = lamp;
     ctx.beginPath();
-    ctx.moveTo(0, y);
-    ctx.lineTo(W, y);
-    ctx.stroke();
+    ctx.ellipse(lx, 31, 7, 4.5, 0, 0, TAU);
+    ctx.fill();
+    // The cone of light falling from it.
+    const cone = ctx.createLinearGradient(lx, 31, lx, floorY);
+    cone.addColorStop(0, 'rgba(255, 236, 190, 0.13)');
+    cone.addColorStop(1, 'rgba(255, 236, 190, 0)');
+    ctx.fillStyle = cone;
+    ctx.beginPath();
+    ctx.moveTo(lx - 6, 31);
+    ctx.lineTo(lx + 6, 31);
+    ctx.lineTo(lx + 59, floorY);
+    ctx.lineTo(lx - 59, floorY);
+    ctx.closePath();
+    ctx.fill();
   }
   ctx.restore();
 
-  // Horizon glow behind the fighters.
-  const glow = ctx.createRadialGradient(W / 2, floorY - 30, 16, W / 2, floorY - 30, 460);
-  glow.addColorStop(0, 'rgba(130, 180, 255, 0.22)');
-  glow.addColorStop(0.45, 'rgba(80, 120, 220, 0.09)');
-  glow.addColorStop(1, 'rgba(0, 0, 0, 0)');
-  ctx.fillStyle = glow;
-  ctx.fillRect(0, floorY - 340, W, 340);
-
-  // Two side banners, which frame the fight and give the eye an edge.
-  for (const [bx, tint] of [[52, 'rgba(87, 217, 255, 0.10)'], [W - 52, 'rgba(255, 138, 76, 0.10)']]) {
-    ctx.fillStyle = tint;
-    ctx.fillRect(bx - 16, 120, 32, floorY - 120);
-    ctx.strokeStyle = tint.replace(/0\.10/, '0.35');
-    ctx.lineWidth = 1;
-    ctx.strokeRect(bx - 16, 120, 32, floorY - 120);
-  }
-
-  // Floor.
+  // --- the floor, in perspective ---
   const floor = ctx.createLinearGradient(0, floorY, 0, H);
-  floor.addColorStop(0, '#2a3454');
-  floor.addColorStop(0.35, '#1a2138');
-  floor.addColorStop(1, '#0b0e1a');
+  floor.addColorStop(0, '#2c3a58');
+  floor.addColorStop(0.22, '#222b46');
+  floor.addColorStop(1, '#0a0d18');
   ctx.fillStyle = floor;
   ctx.fillRect(0, floorY, W, H - floorY);
 
-  // Bright floor edge, the line the fighters stand on.
-  ctx.fillStyle = 'rgba(160, 205, 255, 0.7)';
-  ctx.fillRect(0, floorY - 1, W, 2);
+  // The stage apron: a bright lip the fighters stand behind.
+  ctx.fillStyle = 'rgba(170, 212, 255, 0.85)';
+  ctx.fillRect(0, floorY - 1, W, 1.5);
+  ctx.fillStyle = 'rgba(120, 170, 255, 0.16)';
+  ctx.fillRect(0, floorY + 0.5, W, 5);
 
-  // Perspective floor boards, fading with distance.
-  for (let i = -12; i <= 12; i++) {
-    ctx.strokeStyle = `rgba(120, 160, 230, ${0.02 + Math.max(0, 0.10 - Math.abs(i) * 0.008)})`;
+  // Floor grid receding to the vanishing point.
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(0, floorY, W, H - floorY);
+  ctx.clip();
+  for (let i = -14; i <= 14; i++) {
+    ctx.strokeStyle = `rgba(130, 175, 245, ${0.05 + Math.max(0, 0.16 - Math.abs(i) * 0.011)})`;
     ctx.lineWidth = 1;
     ctx.beginPath();
-    ctx.moveTo(W / 2 + i * 34, floorY);
-    ctx.lineTo(W / 2 + i * 104, H);
+    ctx.moveTo(vanishX + i * 13, vanishY);
+    ctx.lineTo(vanishX + i * 75, H + 30);
     ctx.stroke();
   }
-  for (let i = 1; i <= 4; i++) {
-    const y = floorY + i * i * 4.5;
-    ctx.strokeStyle = `rgba(120, 160, 230, ${0.10 - i * 0.015})`;
+  // Depth lines, spaced by a perspective series so they bunch toward the horizon.
+  for (let i = 1; i <= 9; i++) {
+    const f = i / 9;
+    const y = floorY + (H - floorY) * (f * f);
+    ctx.strokeStyle = `rgba(130, 175, 245, ${0.12 * (1 - f) + 0.02})`;
+    ctx.lineWidth = 1;
     ctx.beginPath();
     ctx.moveTo(0, y);
     ctx.lineTo(W, y);
     ctx.stroke();
   }
-
-  // Ring posts at the walls.
-  for (const px of [STAGE.wallLeft - 14, STAGE.wallRight + 14]) {
-    ctx.fillStyle = '#2b3555';
-    ctx.fillRect(px - 5, floorY - 88, 10, 88);
-    ctx.fillStyle = 'rgba(180, 215, 255, 0.5)';
-    ctx.fillRect(px - 6, floorY - 92, 12, 5);
-  }
-}
-
-/**
- * One fighter, from a skeleton. Every joint is derived from the state, so the same function draws
- * a walk, a crouch, a kick and a knockout.
- */
-export function drawFighter(ctx, f) {
-  const floorY = STAGE.floorY;
-  const groundY = floorY - f.y;
-  const dir = f.facing;
-  const ko = f.state === 'ko';
-  const crouch = f.crouching ? 0.74 : 1;
-  const hurt = f.hitFlash > 0;
-
-  const trim = hurt ? '#ffffff' : f.colors.trim;
-  const deep = hurt ? '#ffd9b0' : f.colors.deep;
-  const edge = 'rgba(6, 9, 18, 0.85)';
-
-  ctx.save();
-
-  // Contact shadow, tighter in the air.
-  const shadowScale = Math.max(0.32, 1 - f.y / 280);
-  ctx.globalAlpha = 0.42 * shadowScale;
-  ctx.fillStyle = '#000';
-  ctx.beginPath();
-  ctx.ellipse(f.x, floorY + 2, 34 * shadowScale, 9 * shadowScale, 0, 0, TAU);
-  ctx.fill();
-  ctx.globalAlpha = 1;
-
-  // --- skeleton ---
-  const hipY = ko ? groundY - 12 : groundY - 48 * crouch;
-  const lean = ko ? 1 : 0;
-  const hipX = f.x;
-  const torsoLen = ko ? 30 : 36 * crouch;
-  // A KO tips the torso over instead of standing it up.
-  const shoulderX = hipX + (ko ? 32 * dir : 3 * dir);
-  const shoulderY = hipY - (ko ? 8 : torsoLen);
-  const headX = shoulderX + (ko ? 14 * dir : 2 * dir);
-  const headY = shoulderY - (ko ? 4 : 13);
-  const headR = 11;
-
-  const swinging = f.state === 'walk' ? Math.sin(f.walkPhase * 2) : 0;
-  const attack = poseFor(f, hipX, hipY, shoulderX, shoulderY, dir, crouch);
-
-  // Back leg (dimmer), then the front leg.
-  limb(ctx, hipX - 5 * dir, hipY, hipX - 12 * dir + swinging * 9, groundY - 3, 8, deep, edge);
-  limb(ctx, hipX + 5 * dir, hipY, hipX + 12 * dir - swinging * 9, groundY - 3, 9, trim, edge);
-  // Boots.
-  ctx.fillStyle = deep;
-  ctx.fillRect(hipX - 12 * dir + swinging * 9 - 7, groundY - 6, 14, 6);
-  ctx.fillStyle = trim;
-  ctx.fillRect(hipX + 12 * dir - swinging * 9 - 7, groundY - 6, 14, 6);
-
-  // The striking limb, behind the torso, drawn at its own reach.
-  if (attack !== null) {
-    limb(ctx, attack.x1, attack.y1, attack.x2, attack.y2, attack.width, attack.color, edge);
-    if (attack.glow) {
-      ctx.save();
-      ctx.globalAlpha = attack.glow;
-      ctx.strokeStyle = '#fff3c4';
-      ctx.lineWidth = attack.width + 9;
-      ctx.lineCap = 'round';
-      ctx.beginPath();
-      ctx.moveTo(attack.x1, attack.y1);
-      ctx.lineTo(attack.x2, attack.y2);
-      ctx.stroke();
-      ctx.restore();
-    }
-    // Fist or boot.
-    ctx.fillStyle = attack.color;
-    ctx.beginPath();
-    ctx.arc(attack.x2, attack.y2, attack.width * 0.7, 0, TAU);
-    ctx.fill();
-  }
-
-  // Torso: a tapered plate with a bright chest trim.
-  ctx.beginPath();
-  ctx.moveTo(shoulderX - 14 * dir, shoulderY - lean * 2);
-  ctx.lineTo(shoulderX + 14 * dir, shoulderY - lean * 2);
-  ctx.lineTo(hipX + 12 * dir, hipY + 3);
-  ctx.lineTo(hipX - 12 * dir, hipY + 3);
-  ctx.closePath();
-  ctx.fillStyle = deep;
-  ctx.fill();
-  ctx.strokeStyle = edge;
-  ctx.lineWidth = 2.5;
-  ctx.stroke();
-
-  // Chest stripe.
-  ctx.strokeStyle = trim;
-  ctx.lineWidth = 2;
-  ctx.beginPath();
-  ctx.moveTo(shoulderX - 9 * dir, shoulderY + 7);
-  ctx.lineTo(hipX + 9 * dir, hipY - 3);
-  ctx.stroke();
-
-  // Shoulder pads.
-  ctx.fillStyle = trim;
-  ctx.beginPath();
-  ctx.ellipse(shoulderX - 13 * dir, shoulderY + 3, 8, 6.5, 0, 0, TAU);
-  ctx.fill();
-  ctx.strokeStyle = edge;
-  ctx.lineWidth = 2;
-  ctx.stroke();
-
-  // Neck and head.
-  limb(ctx, shoulderX, shoulderY, headX, headY + headR * 0.7, 6, deep, edge);
-  ctx.fillStyle = hurt ? '#ffe9d6' : f.colors.skin;
-  ctx.beginPath();
-  ctx.arc(headX, headY, headR, 0, TAU);
-  ctx.fill();
-  ctx.strokeStyle = edge;
-  ctx.lineWidth = 2.5;
-  ctx.stroke();
-
-  // Helmet cap, so the head is not a bare circle.
-  ctx.fillStyle = deep;
-  ctx.beginPath();
-  ctx.arc(headX, headY, headR, Math.PI, TAU);
-  ctx.fill();
-
-  // Visor.
-  ctx.fillStyle = ko ? '#552222' : '#0b0f1c';
-  ctx.beginPath();
-  ctx.ellipse(headX + 2 * dir, headY + 2, headR * 0.66, headR * 0.32, 0, 0, TAU);
-  ctx.fill();
-  if (!ko) {
-    ctx.fillStyle = trim;
-    ctx.globalAlpha = 0.9;
-    ctx.beginPath();
-    ctx.ellipse(headX + 4 * dir, headY + 1, headR * 0.3, headR * 0.13, 0, 0, TAU);
-    ctx.fill();
-    ctx.globalAlpha = 1;
-  }
-
-  // Guard: a raised forearm plus a small shield arc.
-  if (f.blocking && !ko) {
-    limb(ctx, shoulderX + 12 * dir, shoulderY + 4, shoulderX + 20 * dir, shoulderY + 24, 8, trim, edge);
-    ctx.save();
-    ctx.strokeStyle = 'rgba(150, 220, 255, 0.8)';
-    ctx.lineWidth = 2.5;
-    const cx = shoulderX + 12 * dir;
-    const cy = shoulderY + 16;
-    const a0 = dir === 1 ? -1.15 : Math.PI - 1.15;
-    const a1 = dir === 1 ? 1.15 : Math.PI + 1.15;
-    ctx.beginPath();
-    ctx.arc(cx, cy, 30, a0, a1);
-    ctx.stroke();
-    ctx.restore();
-  } else if (attack === null && !ko) {
-    // Resting arm.
-    limb(ctx, shoulderX + 12 * dir, shoulderY + 4, hipX + 17 * dir, hipY + 1, 8, deep, edge);
-  }
-
-  // A KO'd fighter gets a starburst and a slump line, so the frame reads as a knockout.
-  if (ko) {
-    ctx.save();
-    ctx.strokeStyle = 'rgba(255, 214, 140, 0.9)';
-    ctx.lineWidth = 2.5;
-    for (let i = 0; i < 7; i++) {
-      const a = (i / 7) * TAU + 0.4;
-      ctx.beginPath();
-      ctx.moveTo(headX + Math.cos(a) * (headR + 5), headY + Math.sin(a) * (headR + 5));
-      ctx.lineTo(headX + Math.cos(a) * (headR + 15), headY + Math.sin(a) * (headR + 15));
-      ctx.stroke();
-    }
-    ctx.restore();
-  }
-
-  // Hit flash rim.
-  if (f.hitFlash > 0) {
-    ctx.globalAlpha = f.hitFlash * 0.6;
-    ctx.strokeStyle = '#fff';
-    ctx.lineWidth = 2;
-    ctx.beginPath();
-    ctx.arc(hipX, (hipY + shoulderY) / 2, 46, 0, TAU);
-    ctx.stroke();
-    ctx.globalAlpha = 1;
-  }
-
   ctx.restore();
-}
 
-/**
- * Where a striking limb is this frame, or null when nothing is out. The limb extends to the move's
- * own reach, so the picture and the hitbox are the same number, and it glows on its active frames.
- */
-function poseFor(f, hipX, hipY, shoulderX, shoulderY, dir, crouch) {
-  if (f.state !== 'attack' || f.move === null) return null;
-  const spec = MOVES[f.move];
-  const startupT = spec.startup / 60;
-  const activeEnd = (spec.startup + spec.active) / 60;
-  const totalT = (spec.startup + spec.active + spec.recovery) / 60;
+  // A warm reflection pool under the fight, so the fighters sit in the light.
+  const pool = ctx.createRadialGradient(vanishX, floorY + 17, 4, vanishX, floorY + 17, 165);
+  pool.addColorStop(0, 'rgba(255, 226, 170, 0.13)');
+  pool.addColorStop(1, 'rgba(255, 226, 170, 0)');
+  ctx.fillStyle = pool;
+  ctx.fillRect(0, floorY - 5, W, H - floorY + 5);
 
-  let reach;
-  let glow = 0;
-  if (f.moveTime <= startupT) {
-    reach = (f.moveTime / Math.max(startupT, 1e-4)) * spec.reach * 0.35;
-  } else if (f.moveTime <= activeEnd) {
-    reach = spec.reach * (0.35 + 0.65 * Math.min(1, (f.moveTime - startupT) / Math.max(activeEnd - startupT, 1e-4)));
-    glow = 0.55;
-  } else {
-    reach = spec.reach * Math.max(0, 1 - (f.moveTime - activeEnd) / Math.max(totalT - activeEnd, 1e-4));
+  // --- side barriers, which frame the play area ---
+  for (const [bx, tint] of [[STAGE.wallLeft - 23, '63, 210, 255'], [STAGE.wallRight + 23, '255, 95, 61']]) {
+    const bar = ctx.createLinearGradient(bx - 5, 0, bx + 5, 0);
+    bar.addColorStop(0, `rgba(${tint}, 0.05)`);
+    bar.addColorStop(0.5, `rgba(${tint}, 0.30)`);
+    bar.addColorStop(1, `rgba(${tint}, 0.05)`);
+    ctx.fillStyle = bar;
+    ctx.fillRect(bx - 4.5, 48, 9, floorY - 48);
+    ctx.strokeStyle = `rgba(${tint}, 0.55)`;
+    ctx.lineWidth = 1;
+    ctx.strokeRect(bx - 4.5, 48, 9, floorY - 48);
+    // Rope knots.
+    for (let y = 60; y < floorY - 10; y += 23) {
+      ctx.fillStyle = `rgba(${tint}, 0.7)`;
+      ctx.fillRect(bx - 5.5, y, 11, 1.5);
+    }
   }
-
-  const fromX = shoulderX + 10 * dir;
-  const isKick = spec.limb === 'leg';
-  const fromY = isKick ? hipY - 6 : shoulderY + 6;
-  const dropY = isKick ? 6 : -8;
-  return {
-    x1: fromX,
-    y1: fromY,
-    x2: fromX + reach * dir,
-    y2: fromY + dropY * crouch,
-    width: isKick ? 11 : 9,
-    color: f.colors.trim,
-    glow,
-  };
 }
 
-/** Health bars, round pips, the clock and the names: the HUD the brief asks for. */
-export function drawHud(ctx, match) {
-  const W = STAGE.width;
-  const barW = 348;
-  const barH = 24;
-  const top = 30;
-  const leftX = 46;
-  const rightX = W - 46 - barW;
+/** Health bars, round pips, the clock, the names and the combo: the HUD. */
+export function drawHud(ctx, match, t = 0) {
+  // The HUD is drawn in SCREEN pixels, not world units, so text and bars stay sharp on a
+  // 960x540 canvas even though the stage underneath is 480x270. main.js resets the transform
+  // before calling this, which is why the constants here are the canvas's own.
+  const W = VIEW.width;
+  const barW = 336;
+  const barH = 22;
+  const top = 26;
+  const leftX = 40;
+  const rightX = W - 40 - barW;
 
   drawHealthBar(ctx, leftX, top, barW, barH, match.p1, 'left', COLORS.p1);
   drawHealthBar(ctx, rightX, top, barW, barH, match.p2, 'right', COLORS.p2);
 
-  // Round clock, centred.
+  // --- round clock, centred in a hex plate ---
   ctx.save();
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
   const secs = Math.ceil(match.clock);
   const danger = secs <= 10 && match.phase === PHASE.fight;
-  ctx.fillStyle = 'rgba(6, 9, 18, 0.92)';
-  roundRect(ctx, W / 2 - 46, top - 10, 92, 62, 9);
+  const pulse = danger ? 0.75 + Math.sin(t * 9) * 0.25 : 1;
+
+  ctx.beginPath();
+  const cw = 104;
+  const ch = 64;
+  const cx = W / 2;
+  ctx.moveTo(cx - cw / 2 + 10, top - 8);
+  ctx.lineTo(cx + cw / 2 - 10, top - 8);
+  ctx.lineTo(cx + cw / 2, top - 8 + ch / 2);
+  ctx.lineTo(cx + cw / 2 - 10, top - 8 + ch);
+  ctx.lineTo(cx - cw / 2 + 10, top - 8 + ch);
+  ctx.lineTo(cx - cw / 2, top - 8 + ch / 2);
+  ctx.closePath();
+  ctx.fillStyle = 'rgba(6, 10, 20, 0.95)';
   ctx.fill();
-  ctx.strokeStyle = danger ? '#ff5a5a' : 'rgba(150, 190, 255, 0.55)';
+  ctx.strokeStyle = danger ? `rgba(255, 90, 90, ${pulse})` : 'rgba(150, 195, 255, 0.65)';
   ctx.lineWidth = 2;
   ctx.stroke();
-  ctx.fillStyle = danger ? '#ff8080' : '#eef4ff';
-  ctx.font = '700 36px ui-monospace, Menlo, monospace';
-  ctx.fillText(String(secs).padStart(2, '0'), W / 2, top + 16);
-  ctx.font = '700 9px ui-monospace, Menlo, monospace';
-  ctx.fillStyle = 'rgba(150, 178, 220, 0.9)';
-  ctx.fillText('ROUND ' + match.round, W / 2, top + 41);
+
+  ctx.fillStyle = danger ? '#ff8a8a' : '#f2f8ff';
+  ctx.font = '800 34px ui-monospace, "SF Mono", Menlo, monospace';
+  ctx.shadowColor = danger ? 'rgba(255,90,90,0.8)' : 'rgba(140,200,255,0.55)';
+  ctx.shadowBlur = 14;
+  ctx.fillText(String(secs).padStart(2, '0'), cx, top + 16);
+  ctx.shadowBlur = 0;
+  ctx.font = '700 4.6px ui-monospace, Menlo, monospace';
+  ctx.fillStyle = 'rgba(150, 180, 225, 0.92)';
+  ctx.fillText('ROUND ' + match.round, cx, top + 40);
   ctx.restore();
 
-  drawPips(ctx, leftX, top + barH + 10, match.wins.p1, match.p1.colors.trim, 'left');
-  drawPips(ctx, rightX + barW, top + barH + 10, match.wins.p2, match.p2.colors.trim, 'right');
+  drawPips(ctx, leftX, top + barH + 12, match.wins.p1, COLORS.p1.trim, 'left');
+  drawPips(ctx, rightX + barW, top + barH + 12, match.wins.p2, COLORS.p2.trim, 'right');
 
+  // --- names, with each fighter's move list under their own bar ---
   ctx.save();
-  ctx.font = '700 12px ui-monospace, Menlo, monospace';
   ctx.textBaseline = 'top';
+  ctx.font = '800 14px ui-monospace, Menlo, monospace';
   ctx.fillStyle = COLORS.p1.accent;
   ctx.textAlign = 'left';
-  ctx.fillText('PLAYER ONE', leftX, top - 17);
+  ctx.fillText(match.p1.name, leftX, top - 19);
+
   ctx.fillStyle = COLORS.p2.accent;
   ctx.textAlign = 'right';
-  ctx.fillText(match.p2IsCpu ? 'PLAYER TWO  ·  CPU' : 'PLAYER TWO', rightX + barW, top - 17);
+  ctx.fillText(match.p2IsCpu ? match.p2.name + '  ·  CPU' : match.p2.name, rightX + barW, top - 19);
+  ctx.restore();
+
+  // --- combo counter, on the attacker's side ---
+  if (match.combo.count >= 2) {
+    const isP1 = match.combo.side === 'p1';
+    const x = isP1 ? 132 : W - 132;
+    const y = 128;
+    ctx.save();
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    const pop = 1 + Math.max(0, 0.35 - (match.phaseTime - match.combo.at)) * 1.6;
+    ctx.translate(x, y);
+    ctx.scale(pop, pop);
+    ctx.shadowColor = isP1 ? 'rgba(63,210,255,0.9)' : 'rgba(255,95,61,0.9)';
+    ctx.shadowBlur = 18;
+    ctx.font = '900 44px ui-monospace, Menlo, monospace';
+    ctx.fillStyle = '#fff8e0';
+    ctx.fillText(String(match.combo.count), 0, 0);
+    ctx.shadowBlur = 0;
+    ctx.font = '800 12px ui-monospace, Menlo, monospace';
+    ctx.fillStyle = isP1 ? COLORS.p1.accent : COLORS.p2.accent;
+    ctx.fillText('HITS', 0, 24);
+    ctx.font = '700 11px ui-monospace, Menlo, monospace';
+    ctx.fillStyle = 'rgba(220, 232, 255, 0.82)';
+    ctx.fillText(String(match.combo.damage) + ' DMG', 0, 39);
+    ctx.restore();
+  }
+
+  // --- control hints along the bottom, so a still frame says how to play ---
+  ctx.save();
+  ctx.font = '600 10px ui-monospace, Menlo, monospace';
+  ctx.textBaseline = 'bottom';
+  ctx.fillStyle = 'rgba(160, 190, 235, 0.62)';
+  ctx.textAlign = 'left';
+  ctx.fillText('P1  A/D move   S crouch   W jump   J jab   K straight   U low   L heavy', 40, VIEW.height - 12);
+  ctx.textAlign = 'right';
+  ctx.fillText('R restart   F toggle CPU', W - 40, VIEW.height - 12);
   ctx.restore();
 }
 
 function drawHealthBar(ctx, x, y, w, h, fighter, align, colors) {
-  ctx.fillStyle = 'rgba(5, 7, 13, 0.92)';
-  roundRect(ctx, x - 2, y - 2, w + 4, h + 4, 5);
+  ctx.fillStyle = 'rgba(4, 6, 13, 0.94)';
+  roundRect(ctx, x - 3, y - 3, w + 6, h + 6, 5);
   ctx.fill();
-  ctx.strokeStyle = 'rgba(130, 162, 220, 0.5)';
+  ctx.strokeStyle = 'rgba(120, 158, 220, 0.55)';
   ctx.lineWidth = 1;
   ctx.stroke();
 
-  const ratio = Math.max(0, fighter.health / 100);
+  const ratio = Math.max(0, fighter.health / (fighter.maxHealth ?? 120));
+
+  // The spent part of the bar stays visible as a dark red, so damage is legible as a length.
+  ctx.fillStyle = 'rgba(60, 16, 20, 0.75)';
+  roundRect(ctx, x, y, w, h, 3);
+  ctx.fill();
+
   const w2 = w * ratio;
   const from = align === 'left' ? x : x + w - w2;
 
   const grad = ctx.createLinearGradient(from, y, from, y + h);
-  grad.addColorStop(0, colors.accent);
-  grad.addColorStop(0.45, colors.trim);
-  grad.addColorStop(1, colors.deep);
+  // A health bar that shifts toward red as it empties reads faster than a number.
+  if (ratio > 0.5) {
+    grad.addColorStop(0, colors.accent);
+    grad.addColorStop(0.5, colors.trim);
+    grad.addColorStop(1, colors.deep);
+  } else if (ratio > 0.24) {
+    grad.addColorStop(0, '#ffd98a');
+    grad.addColorStop(0.5, '#ffb84c');
+    grad.addColorStop(1, '#a85f10');
+  } else {
+    grad.addColorStop(0, '#ff9a9a');
+    grad.addColorStop(0.5, '#ff5252');
+    grad.addColorStop(1, '#8c1414');
+  }
   ctx.fillStyle = grad;
   roundRect(ctx, from, y, Math.max(0, w2), h, 3);
   ctx.fill();
 
-  ctx.globalAlpha = 0.32;
+  // Gloss on the top third.
+  ctx.globalAlpha = 0.30;
   ctx.fillStyle = '#fff';
-  roundRect(ctx, from, y + 2, Math.max(0, w2), h * 0.34, 2);
+  roundRect(ctx, from, y + 2, Math.max(0, w2), h * 0.30, 2);
   ctx.fill();
   ctx.globalAlpha = 1;
 
-  // Tick every 25 health, so damage is countable at a glance.
-  ctx.strokeStyle = 'rgba(0, 0, 0, 0.4)';
+  // Tick every quarter, so damage is countable at a glance.
+  ctx.strokeStyle = 'rgba(0, 0, 0, 0.46)';
   ctx.lineWidth = 1;
   for (let i = 1; i < 4; i++) {
     const tx = x + (w * i) / 4;
@@ -435,64 +406,81 @@ function drawHealthBar(ctx, x, y, w, h, fighter, align, colors) {
     ctx.stroke();
   }
 
-  ctx.strokeStyle = 'rgba(210, 232, 255, 0.6)';
+  ctx.strokeStyle = 'rgba(205, 230, 255, 0.68)';
   ctx.lineWidth = 1;
-  roundRect(ctx, x - 3, y - 3, w + 6, h + 6, 6);
+  roundRect(ctx, x - 4, y - 4, w + 8, h + 8, 6);
   ctx.stroke();
 
-  // A low-health warning tint, which is a fighting-game convention.
   if (ratio < 0.28) {
-    ctx.globalAlpha = 0.35 + Math.sin(Date.now() / 160) * 0.2;
+    ctx.globalAlpha = 0.40 + Math.sin(Date.now() / 150) * 0.25;
     ctx.strokeStyle = '#ff4d4d';
     ctx.lineWidth = 2;
-    roundRect(ctx, x - 4, y - 4, w + 8, h + 8, 7);
+    roundRect(ctx, x - 5, y - 5, w + 10, h + 10, 7);
     ctx.stroke();
     ctx.globalAlpha = 1;
   }
 }
 
 function drawPips(ctx, x, y, count, color, align) {
-  for (let i = 0; i < 2; i++) {
-    const px = align === 'left' ? x + 8 + i * 20 : x - 8 - i * 20;
-    ctx.beginPath();
-    ctx.arc(px, y + 6, 6, 0, TAU);
+  const total = 3;
+  for (let i = 0; i < total; i++) {
+    const px = align === 'left' ? x + 9 + i * 21 : x - 9 - i * 21;
+    // A rotated square reads as a Tekken round pip rather than a dot.
+    ctx.save();
+    ctx.translate(px, y + 6);
+    ctx.rotate(Math.PI / 4);
     if (i < count) {
       ctx.fillStyle = color;
-      ctx.fill();
+      ctx.shadowColor = color;
+      ctx.shadowBlur = 10;
+      ctx.fillRect(-5, -5, 10, 10);
+      ctx.shadowBlur = 0;
     }
     ctx.strokeStyle = color;
     ctx.lineWidth = 1.6;
-    ctx.stroke();
+    ctx.strokeRect(-5, -5, 10, 10);
+    ctx.restore();
   }
 }
 
 /** Big centred cards: ROUND n, FIGHT, K.O., TIME UP, and the match result. */
 export function drawCards(ctx, match) {
-  const W = STAGE.width;
-  const H = STAGE.height;
+  // Cards are screen-space, like the HUD.
+  const W = VIEW.width;
+  const H = VIEW.height;
 
   if (match.phase === PHASE.ready) {
     const t = match.phaseTime;
     const alpha = t < 1.0 ? Math.min(1, t / 0.18) : Math.max(0, 1 - (t - 1.0) / 0.5);
-    card(ctx, W / 2, H / 2 - 56, 'ROUND ' + match.round, alpha, '#f2f7ff', 76);
-    if (t > 0.5) card(ctx, W / 2, H / 2 + 26, 'FIGHT', Math.max(0, Math.min(1, (t - 0.5) / 0.15)), '#ffd166', 54);
+    // The cards sit in the upper band, ABOVE the fighters' heads (a fighter's head reaches about
+    // y=196 on this canvas). Centring them on H/2 puts a black plate across both torsos, which is
+    // exactly what a screenshot must not do.
+    card(ctx, W / 2, 148, 'ROUND ' + match.round, alpha, '#f2f7ff', 62);
+    if (t > 0.5) {
+      const fightAlpha = Math.max(0, Math.min(1, (t - 0.5) / 0.15)) * Math.max(0, Math.min(1, (1.6 - t) / 0.25));
+      card(ctx, W / 2, 214, 'FIGHT', fightAlpha, '#ffd166', 50);
+    }
     return;
   }
 
   if (match.phase === PHASE.roundEnd || match.phase === PHASE.matchEnd) {
     const ko = match.p1.health <= 0 || match.p2.health <= 0;
-    card(ctx, W / 2, H / 2 - 56, ko ? 'K.O.' : 'TIME UP', Math.min(1, match.phaseTime / 0.12), ko ? '#ff6b6b' : '#a8bcdf', 84);
-    const who = match.roundWinner === 'p1' ? 'PLAYER ONE'
-      : match.roundWinner === 'p2' ? (match.p2IsCpu ? 'CPU' : 'PLAYER TWO')
+    card(ctx, W / 2, 140, ko ? 'K.O.' : 'TIME UP',
+      Math.min(1, match.phaseTime / 0.10), ko ? '#ff6b6b' : '#a8bcdf', 76);
+    const who = match.roundWinner === 'p1' ? match.p1.name
+      : match.roundWinner === 'p2' ? (match.p2IsCpu ? 'CPU' : match.p2.name)
         : 'NOBODY';
-    card(ctx, W / 2, H / 2 + 18, who + ' TAKES THE ROUND', Math.min(1, Math.max(0, (match.phaseTime - 0.15) / 0.15)), '#eef4ff', 26);
+    card(ctx, W / 2, 208, who + ' TAKES THE ROUND',
+      Math.min(1, Math.max(0, (match.phaseTime - 0.15) / 0.15)), '#eef4ff', 23);
 
     if (match.phase === PHASE.matchEnd) {
-      const wins = match.winner === 'p1' ? 'PLAYER ONE WINS THE MATCH'
-        : match.winner === 'p2' ? (match.p2IsCpu ? 'CPU WINS THE MATCH' : 'PLAYER TWO WINS THE MATCH')
+      const wins = match.winner === 'p1' ? match.p1.name + ' WINS THE MATCH'
+        : match.winner === 'p2' ? (match.p2IsCpu ? 'CPU WINS THE MATCH' : match.p2.name + ' WINS THE MATCH')
           : 'THE MATCH IS A DRAW';
-      card(ctx, W / 2, H / 2 + 72, wins, Math.min(1, Math.max(0, (match.phaseTime - 0.3) / 0.15)), '#ffd166', 32);
-      card(ctx, W / 2, H / 2 + 122, 'press R to fight again', Math.min(1, Math.max(0, (match.phaseTime - 0.6) / 0.2)), 'rgba(185, 205, 235, 0.8)', 15);
+      card(ctx, W / 2, 258, wins,
+        Math.min(1, Math.max(0, (match.phaseTime - 0.3) / 0.15)), '#ffd166', 29);
+      card(ctx, W / 2, 306, 'press R to fight again',
+        Math.min(1, Math.max(0, (match.phaseTime - 0.6) / 0.2)), 'rgba(185, 205, 235, 0.8)', 14);
     }
     return;
   }
@@ -504,47 +492,63 @@ function card(ctx, x, y, text, alpha, color, size) {
   ctx.globalAlpha = Math.min(1, alpha);
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
-  ctx.font = `800 ${size}px ui-monospace, "SF Mono", Menlo, monospace`;
-  const w = ctx.measureText(text).width + size * 0.85;
-  const h = size * 1.45;
-  ctx.fillStyle = 'rgba(3, 5, 11, 0.78)';
-  roundRect(ctx, x - w / 2, y - h / 2, w, h, 9);
+  ctx.font = `900 ${size}px ui-monospace, "SF Mono", Menlo, monospace`;
+  const w = ctx.measureText(text).width + size * 0.9;
+  const h = size * 1.42;
+  ctx.fillStyle = 'rgba(3, 5, 11, 0.80)';
+  roundRect(ctx, x - w / 2, y - h / 2, w, h, 8);
   ctx.fill();
-  ctx.strokeStyle = 'rgba(150, 185, 240, 0.4)';
+  ctx.strokeStyle = 'rgba(150, 185, 240, 0.45)';
   ctx.lineWidth = 1.5;
   ctx.stroke();
+  // A double edge, so the plate looks like a game card and not a tooltip.
+  ctx.strokeStyle = 'rgba(255, 255, 255, 0.10)';
+  ctx.lineWidth = 1;
+  roundRect(ctx, x - w / 2 + 5, y - h / 2 + 5, w - 10, h - 10, 6);
+  ctx.stroke();
   ctx.shadowColor = color;
-  ctx.shadowBlur = 20;
+  ctx.shadowBlur = 26;
   ctx.fillStyle = color;
-  ctx.fillText(text, x, y + 2);
+  ctx.fillText(text, x, y + 3);
   ctx.restore();
 }
 
 /**
  * A move-range guide under a fighter's feet: a dashed bar to the tip of the move that is out. It
- * makes "moves with ranges" visible in a still frame, which is one of the judge's criteria.
+ * makes "moves with ranges" visible in a still frame, and the height band is drawn too, so the
+ * guard triangle is legible in a screenshot.
  */
 export function drawRangeGuide(ctx, fighter) {
   if (fighter.state !== 'attack' || fighter.move === null) return;
   const spec = MOVES[fighter.move];
   const dir = fighter.facing;
-  const y = STAGE.floorY + 12;
-  const from = fighter.x + dir * 22;
-  const to = fighter.x + dir * (22 + spec.reach);
+  const y = STAGE.floorY + 8;
+  const from = fighter.x + dir * 11;
+  const to = fighter.x + dir * (11 + spec.reach);
+  const tint = spec.height === 'low' ? '255, 190, 90'
+    : spec.height === 'high' ? '255, 120, 120'
+      : '150, 220, 255';
+
   ctx.save();
-  ctx.strokeStyle = 'rgba(255, 214, 140, 0.42)';
-  ctx.lineWidth = 2;
-  ctx.setLineDash([6, 5]);
+  ctx.strokeStyle = `rgba(${tint}, 0.55)`;
+  ctx.lineWidth = 1.2;
+  ctx.setLineDash([3, 2.5]);
   ctx.beginPath();
   ctx.moveTo(from, y);
   ctx.lineTo(to, y);
   ctx.stroke();
   ctx.setLineDash([]);
-  // Reach label at the tip, so the number is readable.
-  ctx.fillStyle = 'rgba(255, 224, 160, 0.55)';
-  ctx.font = '600 9px ui-monospace, Menlo, monospace';
+
+  // End tick, so the reach endpoint is a mark rather than the end of a line.
+  ctx.beginPath();
+  ctx.moveTo(to, y - 3);
+  ctx.lineTo(to, y + 3);
+  ctx.stroke();
+
+  ctx.fillStyle = `rgba(${tint}, 0.85)`;
+  ctx.font = '700 4.6px ui-monospace, Menlo, monospace';
   ctx.textAlign = dir === 1 ? 'left' : 'right';
   ctx.textBaseline = 'middle';
-  ctx.fillText(spec.name.toUpperCase(), to + dir * 4, y);
+  ctx.fillText(spec.name.toUpperCase() + ' · ' + spec.height.toUpperCase(), to + dir * 3, y);
   ctx.restore();
 }
